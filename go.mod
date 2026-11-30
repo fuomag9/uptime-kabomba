@@ -3,7 +3,7 @@ module github.com/fuomag9/uptime-kabomba
 go 1.26.0
 
 require (
-	github.com/chromedp/cdproto v0.160.7
+	github.com/chromedp/cdproto v0.160.12
 	github.com/chromedp/chromedp v0.24.0
 	github.com/docker/docker v28.5.2+incompatible
 	github.com/go-chi/chi/v5 v5.5.0
