@@ -88,7 +88,7 @@ func HandleUptimeBadge(db *gorm.DB) http.HandlerFunc {
 
 		calculator := uptime.NewCalculator(db)
 
-		// Get period from query (default 30d)
+		// Get period from query (default 30d), allowlisted to prevent arbitrary label text
 		period := r.URL.Query().Get("period")
 		var stats *uptime.UptimeStats
 
@@ -100,6 +100,7 @@ func HandleUptimeBadge(db *gorm.DB) http.HandlerFunc {
 		case "90d":
 			stats, err = calculator.Calculate90DayUptime(id)
 		default:
+			period = "30d"
 			stats, err = calculator.Calculate30DayUptime(id)
 		}
 
@@ -124,10 +125,7 @@ func HandleUptimeBadge(db *gorm.DB) http.HandlerFunc {
 			}
 		}
 
-		label := "uptime"
-		if period != "" {
-			label = fmt.Sprintf("uptime (%s)", period)
-		}
+		label := fmt.Sprintf("uptime (%s)", period)
 
 		svg := generateBadgeSVG(label, uptimeText, color)
 
@@ -159,7 +157,7 @@ func HandlePingBadge(db *gorm.DB) http.HandlerFunc {
 		var result struct {
 			AvgPing float64 `gorm:"column:avg_ping"`
 		}
-		err = db.Raw(`SELECT AVG(ping) as avg_ping FROM (SELECT ping FROM heartbeats WHERE monitor_id = ? AND status = 1 ORDER BY time DESC LIMIT 10)`, id).
+		err = db.Raw(`SELECT COALESCE(AVG(ping), 0) AS avg_ping FROM (SELECT ping FROM heartbeats WHERE monitor_id = ? AND status = 1 ORDER BY time DESC LIMIT 10) AS sub`, id).
 			Scan(&result).Error
 		avgPing := result.AvgPing
 

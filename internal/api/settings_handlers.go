@@ -8,6 +8,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
+	"github.com/fuomag9/uptime-kabomba/internal/config"
 	"github.com/fuomag9/uptime-kabomba/internal/models"
 )
 
@@ -45,7 +46,7 @@ type ChangePasswordRequest struct {
 }
 
 // HandleChangePassword changes the current user's password
-func HandleChangePassword(db *gorm.DB) http.HandlerFunc {
+func HandleChangePassword(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
 
@@ -60,8 +61,8 @@ func HandleChangePassword(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		if len(req.NewPassword) < 8 {
-			http.Error(w, "New password must be at least 8 characters", http.StatusBadRequest)
+		if len(req.NewPassword) < 8 || len(req.NewPassword) > 72 {
+			http.Error(w, "New password must be between 8 and 72 characters", http.StatusBadRequest)
 			return
 		}
 
@@ -69,6 +70,11 @@ func HandleChangePassword(db *gorm.DB) http.HandlerFunc {
 		var dbUser models.User
 		if err := db.First(&dbUser, user.ID).Error; err != nil {
 			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
+
+		if !dbUser.HasPassword() {
+			http.Error(w, "Password change is not available for OAuth-only accounts", http.StatusBadRequest)
 			return
 		}
 
@@ -91,12 +97,10 @@ func HandleChangePassword(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		// Revoke every outstanding refresh token for this account: if the
-		// password was changed because a credential/session leaked, a
-		// stolen refresh token should stop working the moment the user
-		// notices and rotates their password, not silently keep minting
-		// fresh access tokens until it expires on its own.
+		// Revoke all other refresh tokens for this account, then reissue a
+		// fresh session for the caller so they aren't abruptly logged out.
 		revokeAllRefreshTokensForUser(db, user.ID)
+		_ = issueSession(w, db, cfg, user.ID)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"message": "Password changed successfully"})

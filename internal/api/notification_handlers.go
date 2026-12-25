@@ -38,10 +38,14 @@ func HandleGetNotificationsV2(db *gorm.DB) http.HandlerFunc {
 func HandleGetNotification(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		notificationID := chi.URLParam(r, "id")
+		notificationID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid notification ID", http.StatusBadRequest)
+			return
+		}
 
 		var notif models.Notification
-		err := db.Where("id = ? AND user_id = ?", notificationID, user.ID).
+		err = db.Where("id = ? AND user_id = ?", notificationID, user.ID).
 			First(&notif).Error
 
 		if err != nil {
@@ -68,7 +72,7 @@ func HandleCreateNotification(db *gorm.DB) http.HandlerFunc {
 			Type      string                 `json:"type"`
 			Config    map[string]interface{} `json:"config"`
 			IsDefault bool                   `json:"is_default"`
-			Active    bool                   `json:"active"`
+			Active    *bool                  `json:"active"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -96,6 +100,11 @@ func HandleCreateNotification(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
+		active := true
+		if req.Active != nil {
+			active = *req.Active
+		}
+
 		// Create notification
 		notif := models.Notification{
 			UserID:    user.ID,
@@ -103,7 +112,7 @@ func HandleCreateNotification(db *gorm.DB) http.HandlerFunc {
 			Type:      req.Type,
 			Config:    string(configJSON),
 			IsDefault: req.IsDefault,
-			Active:    true,
+			Active:    active,
 			CreatedAt: time.Now(),
 			UpdatedAt: time.Now(),
 		}
@@ -237,11 +246,15 @@ func HandleDeleteNotification(db *gorm.DB) http.HandlerFunc {
 func HandleTestNotification(db *gorm.DB, dispatcher *notification.Dispatcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		notificationID := chi.URLParam(r, "id")
+		notificationID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid notification ID", http.StatusBadRequest)
+			return
+		}
 
 		// Get notification from database
 		var modelNotif models.Notification
-		err := db.Where("id = ? AND user_id = ?", notificationID, user.ID).
+		err = db.Where("id = ? AND user_id = ?", notificationID, user.ID).
 			First(&modelNotif).Error
 
 		if err != nil {

@@ -2,8 +2,11 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
-import { apiClient } from '@/lib/api';
+import { useQueryClient } from '@tanstack/react-query';
+import { apiClient, User } from '@/lib/api';
+import { wsClient } from '@/lib/websocket';
 import { useWebSocket } from '@/hooks/useWebSocket';
+import { clearHeartbeatState } from '@/hooks/useMonitorHeartbeats';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { MonitorSidebar } from '@/components/MonitorSidebar';
 import Link from 'next/link';
@@ -18,8 +21,9 @@ export default function DashboardLayout({
 }) {
   const router = useRouter();
   const pathname = usePathname();
-  const [user, setUser] = useState<any>(null);
-  const { connected } = useWebSocket();
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState<User | null>(null);
+  const { connected } = useWebSocket(user !== null);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -36,11 +40,24 @@ export default function DashboardLayout({
   const handleLogout = async () => {
     try {
       await apiClient.logout();
-      router.push('/login');
     } catch (err) {
       console.error('Logout failed:', err);
+    } finally {
+      wsClient.disconnect();
+      clearHeartbeatState();
+      queryClient.clear();
+      setUser(null);
+      router.push('/login');
     }
   };
+
+  if (!user) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-solid border-primary border-r-transparent" />
+      </div>
+    );
+  }
 
   const navLinks = [
     { href: '/notifications', label: 'Notifications', isActive: pathname === '/notifications' },

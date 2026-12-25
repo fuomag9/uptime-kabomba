@@ -5,10 +5,43 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/docker/docker/client"
+
+	"github.com/fuomag9/uptime-kabomba/internal/netsec"
 )
+
+func validateDockerHost(dockerHost string) error {
+	if dockerHost == "" {
+		return nil
+	}
+
+	u, err := url.Parse(dockerHost)
+	if err != nil {
+		return fmt.Errorf("invalid docker_host URL: %w", err)
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "tcp" && scheme != "http" && scheme != "https" {
+		return fmt.Errorf("docker_host scheme %q is not allowed (only tcp, http, https)", u.Scheme)
+	}
+
+	hostname := u.Hostname()
+	if hostname == "" {
+		return fmt.Errorf("docker_host must include a hostname")
+	}
+
+	cfg := GetConfig()
+	ssrfProtection := netsec.NewSSRFProtection(cfg.AllowPrivateIPs, cfg.AllowMetadataEndpoints)
+	if err := ssrfProtection.ValidateHost(hostname); err != nil {
+		return fmt.Errorf("docker_host validation failed: %w", err)
+	}
+
+	return nil
+}
 
 // DockerMonitor checks if a Docker container is running
 type DockerMonitor struct{}
@@ -40,19 +73,36 @@ func (d *DockerMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat
 		dockerHost = host
 	}
 
-	// Create custom HTTP client with IP version support
-	httpClient := &http.Client{
+	// Validate user-supplied docker_host against allowed schemes and SSRF policy
+	if dockerHost != "" {
+		if err := validateDockerHost(dockerHost); err != nil {
+			heartbeat.Status = StatusDown
+			heartbeat.Message = err.Error()
+			return heartbeat, nil
+		}
+	}
+
+	// Create custom HTTP client with IP version support and SSRF protection
+	cfg := GetConfig()
+	ssrfProtection := netsec.NewSSRFProtection(cfg.AllowPrivateIPs, cfg.AllowMetadataEndpoints)
+	baseDialer := &net.Dialer{
 		Timeout: time.Duration(monitor.Timeout) * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				// Determine network based on IP version preference
-				network = GetNetworkForIPVersion(network, monitor.IPVersion)
-				dialer := &net.Dialer{
-					Timeout: time.Duration(monitor.Timeout) * time.Second,
-				}
-				return dialer.DialContext(ctx, network, addr)
-			},
+	}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialNet := GetNetworkForIPVersion(network, monitor.IPVersion)
+			if dockerHost != "" && dialNet != "unix" {
+				return ssrfProtection.SafeDialContext(baseDialer)(ctx, dialNet, addr)
+			}
+			return baseDialer.DialContext(ctx, dialNet, addr)
 		},
+	}
+	defer transport.CloseIdleConnections()
+
+	httpClient := &http.Client{
+		Timeout:   time.Duration(monitor.Timeout) * time.Second,
+		Transport: transport,
 	}
 
 	// Create Docker client with custom HTTP client
@@ -139,10 +189,14 @@ func (d *DockerMonitor) Validate(monitor *Monitor) error {
 		return fmt.Errorf("container name or ID is required")
 	}
 
-	// Validate Docker host format if provided
+	// Validate Docker host format, scheme, and SSRF policy if provided
 	if host, ok := monitor.Config["docker_host"]; ok {
-		if _, ok := host.(string); !ok {
+		hostStr, ok := host.(string)
+		if !ok {
 			return fmt.Errorf("docker_host must be a string")
+		}
+		if err := validateDockerHost(hostStr); err != nil {
+			return err
 		}
 	}
 

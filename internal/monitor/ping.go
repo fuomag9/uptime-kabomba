@@ -46,8 +46,23 @@ func (p *PingMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, 
 		size = int(s)
 	}
 
-	// Create pinger
-	pinger, err := ping.NewPinger(host)
+	// Determine IP version preference before resolving so NewPinger gets a
+	// validated, pinned IP matching the requested address family.
+	network := GetNetworkForIPVersion("ip", monitor.IPVersion)
+
+	// Re-resolve and validate the target IP atomically at check time to
+	// prevent DNS-rebinding SSRF bypasses.
+	cfg := GetConfig()
+	ssrfProtection := netsec.NewSSRFProtection(cfg.AllowPrivateIPs, cfg.AllowMetadataEndpoints)
+	ip, err := ssrfProtection.ResolveHostContext(ctx, host, network)
+	if err != nil {
+		heartbeat.Status = StatusDown
+		heartbeat.Message = fmt.Sprintf("Host validation failed: %v", err)
+		return heartbeat, nil
+	}
+
+	// Create pinger with the resolved IP literal
+	pinger, err := ping.NewPinger(ip.String())
 	if err != nil {
 		heartbeat.Status = StatusDown
 		heartbeat.Message = fmt.Sprintf("Failed to create pinger: %v", err)
@@ -66,7 +81,6 @@ func (p *PingMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, 
 	}
 
 	// Set IP version preference
-	network := GetNetworkForIPVersion("ip", monitor.IPVersion)
 	pinger.SetNetwork(network)
 
 	// Run ping with context support

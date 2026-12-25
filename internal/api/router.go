@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"log"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 )
 
 // NewRouter creates a new HTTP router
-func NewRouter(cfg *config.Config, db *gorm.DB, hub *websocket.Hub, executor *monitor.Executor, dispatcher *notification.Dispatcher) http.Handler {
+func NewRouter(ctx context.Context, cfg *config.Config, db *gorm.DB, hub *websocket.Hub, executor *monitor.Executor, dispatcher *notification.Dispatcher) http.Handler {
 	r := chi.NewRouter()
 
 	// Trusted reverse proxies allowed to set X-Forwarded-For (see ClientIP).
@@ -38,7 +39,7 @@ func NewRouter(cfg *config.Config, db *gorm.DB, hub *websocket.Hub, executor *mo
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   cfg.CORSOrigins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-Status-Page-Password", "X-API-Key"},
 		ExposedHeaders:   []string{"Link"},
 		AllowCredentials: true,
 		MaxAge:           300,
@@ -57,23 +58,23 @@ func NewRouter(cfg *config.Config, db *gorm.DB, hub *websocket.Hub, executor *mo
 
 	// Global rate limiter - 100 requests per minute per IP
 	globalLimiter := NewRateLimiter(100.0/60.0, 20)
-	globalLimiter.CleanupOldLimiters()
+	globalLimiter.CleanupOldLimiters(ctx)
 	r.Use(RateLimitMiddleware(globalLimiter, trustedProxies))
 
 	// Strict rate limiter for auth endpoints - 5 requests per 15 minutes, burst of 2
 	authLimiter := NewRateLimiter(5.0/900.0, 2)
-	authLimiter.CleanupOldLimiters()
+	authLimiter.CleanupOldLimiters(ctx)
 
 	// Per-account login lockout, independent of the (now un-spoofable, but
 	// still shared-per-proxy) IP-based limiter above.
 	loginAttempts := NewLoginAttemptTracker()
-	loginAttempts.Cleanup()
+	loginAttempts.Cleanup(ctx)
 
 	// Per-user rate limiter for the notification test endpoint - separate
 	// bucket/map from authLimiter so testing notifications never contends
 	// with login attempts.
 	notificationTestLimiter := NewRateLimiter(5.0/900.0, 2)
-	notificationTestLimiter.CleanupOldLimiters()
+	notificationTestLimiter.CleanupOldLimiters(ctx)
 
 	// Initialize OAuth client if enabled
 	// Discovery is now lazy, so initialization won't fail even if OIDC provider is unreachable
@@ -102,9 +103,11 @@ func NewRouter(cfg *config.Config, db *gorm.DB, hub *websocket.Hub, executor *mo
 		// Public status page endpoint (no auth required)
 		r.Get("/status/{slug}", HandleGetPublicStatusPage(db))
 
+		// Always expose OAuth config so frontend can detect disabled state without 404
+		r.Get("/auth/oauth/config", HandleGetOAuthConfig(cfg))
+
 		// OAuth routes (if enabled)
 		if oauthClient != nil {
-			r.Get("/auth/oauth/config", HandleGetOAuthConfig(cfg))
 			r.Get("/auth/oauth/authorize", HandleOAuthAuthorize(db, cfg, oauthClient))
 			r.Get("/auth/oauth/callback", HandleOAuthCallback(db, cfg, oauthClient))
 			r.With(StrictRateLimitMiddleware(authLimiter, trustedProxies)).Post("/auth/oauth/link", HandleOAuthLinkAccount(db, cfg))
@@ -120,7 +123,7 @@ func NewRouter(cfg *config.Config, db *gorm.DB, hub *websocket.Hub, executor *mo
 			// Settings routes
 			r.Get("/settings", HandleGetUserSettings(db))
 			r.Put("/settings", HandleUpdateUserSettings(db))
-			r.Post("/user/change-password", HandleChangePassword(db))
+			r.With(StrictRateLimitMiddleware(authLimiter, trustedProxies)).Post("/user/change-password", HandleChangePassword(db, cfg))
 
 			// Monitor routes
 			r.Get("/monitors", HandleGetMonitors(db))

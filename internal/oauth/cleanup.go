@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -10,17 +11,23 @@ import (
 )
 
 // StartCleanupJob starts a background job to clean up expired OAuth sessions and linking tokens
-func StartCleanupJob(db *gorm.DB) {
+func StartCleanupJob(ctx context.Context, db *gorm.DB) {
 	log.Println("OAuth: Starting cleanup job (runs every 10 minutes)")
 
 	// Run cleanup immediately on start
 	go cleanupExpiredRecords(db)
 
-	// Then run every 10 minutes
+	// Then run every 10 minutes until ctx is cancelled
 	ticker := time.NewTicker(10 * time.Minute)
 	go func() {
-		for range ticker.C {
-			cleanupExpiredRecords(db)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				cleanupExpiredRecords(db)
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 }

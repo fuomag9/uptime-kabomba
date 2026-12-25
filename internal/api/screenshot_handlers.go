@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -131,11 +132,20 @@ func serveSnapshotFile(db *gorm.DB, storagePath string, getPath func(*monitor.Pa
 			return
 		}
 
-		absPath := filepath.Clean(filepath.Join(storagePath, relPath))
+		absStorage, err := filepath.Abs(storagePath)
+		if err != nil {
+			http.Error(w, "Invalid storage path", http.StatusInternalServerError)
+			return
+		}
+		absPath, err := filepath.Abs(filepath.Join(absStorage, relPath))
+		if err != nil {
+			http.Error(w, "Invalid file path", http.StatusBadRequest)
+			return
+		}
 
-		// Verify the file path doesn't escape the storage directory
-		cleanStorage := filepath.Clean(storagePath)
-		if len(absPath) < len(cleanStorage) || absPath[:len(cleanStorage)] != cleanStorage {
+		// Enforce directory boundary via filepath.Rel (prevents sibling-prefix bypass).
+		rel, err := filepath.Rel(absStorage, absPath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			http.Error(w, "Invalid file path", http.StatusBadRequest)
 			return
 		}
@@ -147,7 +157,7 @@ func serveSnapshotFile(db *gorm.DB, storagePath string, getPath func(*monitor.Pa
 		}
 
 		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
 		w.Write(data)
 	}
 }

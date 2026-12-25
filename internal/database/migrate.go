@@ -43,6 +43,7 @@ func RunMigrations(cfg config.DatabaseConfig) error {
 	if err != nil {
 		return fmt.Errorf("failed to create migration instance: %w", err)
 	}
+	defer m.Close()
 
 	// Run migrations
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {

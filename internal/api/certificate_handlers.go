@@ -1,7 +1,10 @@
 package api
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +15,24 @@ import (
 
 	"github.com/fuomag9/uptime-kabomba/internal/models"
 )
+
+var (
+	errCertInUse    = errors.New("certificate is in use by one or more monitors")
+	errCertNotFound = errors.New("certificate not found")
+)
+
+func validateCertificatePEMs(certPEM, keyPEM, caPEM string) error {
+	if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil {
+		return errors.New("invalid certificate or private key PEM: " + err.Error())
+	}
+	if strings.TrimSpace(caPEM) != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+			return errors.New("invalid CA certificate PEM")
+		}
+	}
+	return nil
+}
 
 func HandleGetCertificates(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +91,10 @@ func HandleCreateCertificate(db *gorm.DB) http.HandlerFunc {
 			http.Error(w, "name, cert_pem, and key_pem are required", http.StatusBadRequest)
 			return
 		}
+		if err := validateCertificatePEMs(req.CertPEM, req.KeyPEM, req.CAPEM); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 
 		cert := models.Certificate{
 			UserID:    user.ID,
@@ -112,6 +137,26 @@ func HandleUpdateCertificate(db *gorm.DB) http.HandlerFunc {
 		}
 		if req.Name == "" || req.CertPEM == "" {
 			http.Error(w, "name and cert_pem are required", http.StatusBadRequest)
+			return
+		}
+
+		// Load existing certificate to validate key pair when key_pem is omitted
+		var existing models.Certificate
+		if err := db.Where("id = ? AND user_id = ?", id, user.ID).First(&existing).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				http.Error(w, "Certificate not found", http.StatusNotFound)
+			} else {
+				http.Error(w, "Failed to fetch certificate", http.StatusInternalServerError)
+			}
+			return
+		}
+
+		keyToValidate := req.KeyPEM
+		if keyToValidate == "" {
+			keyToValidate = existing.KeyPEM
+		}
+		if err := validateCertificatePEMs(req.CertPEM, keyToValidate, req.CAPEM); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
@@ -159,23 +204,34 @@ func HandleDeleteCertificate(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		count, err := countCertificateUsage(db, user.ID, id)
-		if err != nil {
-			http.Error(w, "Failed to check certificate usage", http.StatusInternalServerError)
-			return
-		}
-		if count > 0 {
+		err = db.Transaction(func(tx *gorm.DB) error {
+			count, err := countCertificateUsage(tx, user.ID, id)
+			if err != nil {
+				return err
+			}
+			if count > 0 {
+				return errCertInUse
+			}
+
+			result := tx.Where("id = ? AND user_id = ?", id, user.ID).Delete(&models.Certificate{})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return errCertNotFound
+			}
+			return nil
+		})
+		if errors.Is(err, errCertInUse) {
 			http.Error(w, "Certificate is in use by one or more monitors", http.StatusConflict)
 			return
 		}
-
-		result := db.Where("id = ? AND user_id = ?", id, user.ID).Delete(&models.Certificate{})
-		if result.Error != nil {
-			http.Error(w, "Failed to delete certificate", http.StatusInternalServerError)
+		if errors.Is(err, errCertNotFound) {
+			http.Error(w, "Certificate not found", http.StatusNotFound)
 			return
 		}
-		if result.RowsAffected == 0 {
-			http.Error(w, "Certificate not found", http.StatusNotFound)
+		if err != nil {
+			http.Error(w, "Failed to delete certificate", http.StatusInternalServerError)
 			return
 		}
 

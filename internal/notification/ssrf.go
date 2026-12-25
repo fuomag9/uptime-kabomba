@@ -1,6 +1,12 @@
 package notification
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+)
 
 // OutboundGuard validates destinations before a provider is allowed to
 // contact them, so a user-supplied webhook/server/SMTP destination can't be
@@ -11,6 +17,8 @@ import "fmt"
 type OutboundGuard interface {
 	ValidateURL(rawURL string) error
 	ValidateHost(host string) error
+	ResolveHostContext(ctx context.Context, hostname, network string) (net.IP, error)
+	SafeDialContext(baseDialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 var outboundGuard OutboundGuard
@@ -48,4 +56,48 @@ func validateOutboundHost(host string) error {
 		return fmt.Errorf("destination not allowed: %w", err)
 	}
 	return nil
+}
+
+// resolveOutboundHostContext resolves and validates host atomically for
+// non-HTTP outbound callers (SMTP), returning the validated IP literal to dial.
+func resolveOutboundHostContext(ctx context.Context, host string) (net.IP, error) {
+	if outboundGuard != nil {
+		ip, err := outboundGuard.ResolveHostContext(ctx, host, "tcp")
+		if err != nil {
+			return nil, fmt.Errorf("destination not allowed: %w", err)
+		}
+		return ip, nil
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("hostname does not resolve to any IP address")
+	}
+	return ips[0], nil
+}
+
+// newSafeHTTPClient builds an *http.Client that disables keep-alives,
+// caps redirects to 3 hops, and enforces SSRF validation + IP pinning on
+// every connection (including redirect hops) via outboundGuard.SafeDialContext.
+func newSafeHTTPClient(timeout time.Duration) *http.Client {
+	baseDialer := &net.Dialer{Timeout: timeout}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext:       baseDialer.DialContext,
+	}
+	if outboundGuard != nil {
+		transport.DialContext = outboundGuard.SafeDialContext(baseDialer)
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("stopped after 3 redirects")
+			}
+			return nil
+		},
+	}
 }

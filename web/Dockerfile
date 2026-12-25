@@ -21,10 +21,16 @@ FROM node:26-alpine
 WORKDIR /app
 
 # Copy standalone output from builder
-COPY --from=builder /app/.next/standalone ./
+COPY --from=builder --chown=node:node /app/.next/standalone ./
 
 # Copy static assets
-COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder --chown=node:node /app/.next/static ./.next/static
+
+# Ensure Next.js runtime cache directory is writable by non-root user
+RUN mkdir -p /app/.next/cache && chown -R node:node /app
+
+# Run as non-root user
+USER node
 
 # Expose port
 EXPOSE 3000

@@ -22,12 +22,14 @@ type Executor struct {
 
 // monitorJob represents a running monitor job
 type monitorJob struct {
-	monitor            *Monitor
-	ticker             *time.Ticker
-	stop               chan bool
-	executor           *Executor
-	lastStatus         int // Track last status for change detection
-	consecutiveFailures int // Track consecutive down statuses
+	monitor             *Monitor
+	ticker              *time.Ticker
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	executor            *Executor
+	lastStatus          int  // Track last status for change detection
+	consecutiveFailures int  // Track consecutive down statuses
+	notifiedDown        bool // Track whether a DOWN notification was actually sent
 }
 
 // NewExecutor creates a new monitor executor
@@ -66,8 +68,14 @@ func (e *Executor) StartMonitor(monitor *Monitor) {
 
 	// Stop existing job if running
 	if job, exists := e.monitors[monitor.ID]; exists {
-		job.stop <- true
+		job.cancel()
 		delete(e.monitors, monitor.ID)
+	}
+
+	// Guard against non-positive interval (time.NewTicker panics on <= 0)
+	interval := monitor.Interval
+	if interval <= 0 {
+		interval = 60
 	}
 
 	// Get last heartbeat status from database
@@ -76,38 +84,41 @@ func (e *Executor) StartMonitor(monitor *Monitor) {
 		Status int `gorm:"column:status"`
 	}
 	query := `SELECT status FROM heartbeats WHERE monitor_id = ? ORDER BY time DESC LIMIT 1`
-	if err := e.db.Raw(query, monitor.ID).Scan(&lastHeartbeat).Error; err == nil {
+	if res := e.db.Raw(query, monitor.ID).Scan(&lastHeartbeat); res.Error == nil && res.RowsAffected > 0 {
 		lastStatus = lastHeartbeat.Status
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	// Create new job
 	job := &monitorJob{
-		monitor:    monitor,
-		ticker:     time.NewTicker(time.Duration(monitor.Interval) * time.Second),
-		stop:       make(chan bool),
-		executor:   e,
-		lastStatus: lastStatus,
+		monitor:      monitor,
+		ticker:       time.NewTicker(time.Duration(interval) * time.Second),
+		ctx:          ctx,
+		cancel:       cancel,
+		executor:     e,
+		lastStatus:   lastStatus,
+		notifiedDown: lastStatus == StatusDown,
 	}
 
 	e.monitors[monitor.ID] = job
 
-	// Run first check immediately
-	go job.runCheck()
-
-	// Start ticker
+	// Run checks sequentially inside a single goroutine per monitor to prevent
+	// overlapping checks and data races on consecutiveFailures/lastStatus.
 	go func() {
+		defer job.ticker.Stop()
+		job.runCheck(job.ctx)
 		for {
 			select {
 			case <-job.ticker.C:
-				go job.runCheck()
-			case <-job.stop:
-				job.ticker.Stop()
+				job.runCheck(job.ctx)
+			case <-job.ctx.Done():
 				return
 			}
 		}
 	}()
 
-	log.Printf("Started monitor: %s (ID: %d, Interval: %ds)", monitor.Name, monitor.ID, monitor.Interval)
+	log.Printf("Started monitor: %s (ID: %d, Interval: %ds)", monitor.Name, monitor.ID, interval)
 }
 
 // StopMonitor stops monitoring for a specific monitor
@@ -116,7 +127,7 @@ func (e *Executor) StopMonitor(monitorID int) {
 	defer e.mu.Unlock()
 
 	if job, exists := e.monitors[monitorID]; exists {
-		job.stop <- true
+		job.cancel()
 		delete(e.monitors, monitorID)
 		log.Printf("Stopped monitor ID: %d", monitorID)
 	}
@@ -128,7 +139,7 @@ func (e *Executor) Stop() {
 	defer e.mu.Unlock()
 
 	for id, job := range e.monitors {
-		job.stop <- true
+		job.cancel()
 		delete(e.monitors, id)
 	}
 
@@ -136,7 +147,11 @@ func (e *Executor) Stop() {
 }
 
 // runCheck performs a single monitor check
-func (job *monitorJob) runCheck() {
+func (job *monitorJob) runCheck(jobCtx context.Context) {
+	if jobCtx.Err() != nil {
+		return
+	}
+
 	monitor := job.monitor
 
 	// Get monitor type
@@ -146,8 +161,13 @@ func (job *monitorJob) runCheck() {
 		return
 	}
 
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(monitor.Timeout+5)*time.Second)
+	// Create context with timeout derived from jobCtx so stopping/deleting
+	// a monitor cancels in-flight checks immediately.
+	checkTimeout := monitor.Timeout + 5
+	if checkTimeout <= 5 {
+		checkTimeout = 35
+	}
+	ctx, cancel := context.WithTimeout(jobCtx, time.Duration(checkTimeout)*time.Second)
 	defer cancel()
 
 	// Perform check
@@ -163,6 +183,16 @@ func (job *monitorJob) runCheck() {
 		return
 	}
 
+	// Do not record heartbeats or send notifications if stopped during check.
+	if jobCtx.Err() != nil {
+		return
+	}
+
+	// Mark status transitions as important so cleanup jobs preserve history.
+	if job.lastStatus != StatusPending && heartbeat.Status != job.lastStatus {
+		heartbeat.Important = true
+	}
+
 	// Save heartbeat to database
 	if err := job.saveHeartbeat(heartbeat); err != nil {
 		log.Printf("Failed to save heartbeat for monitor %d: %v", monitor.ID, err)
@@ -176,7 +206,6 @@ func (job *monitorJob) runCheck() {
 
 	// Detect status changes and send notifications
 	if job.executor.dispatcher != nil {
-		ctx := context.Background()
 		monitorURL := "" // TODO: Generate monitor URL when status pages are implemented
 
 		// Track consecutive failures for resend logic
@@ -189,7 +218,7 @@ func (job *monitorJob) runCheck() {
 			shouldNotify := false
 			if resendInterval == 0 {
 				// resend_interval=0 means notify only once per downtime period (never resend)
-				if job.consecutiveFailures == 1 {
+				if job.consecutiveFailures == 1 && !job.notifiedDown {
 					shouldNotify = true
 				}
 			} else {
@@ -211,7 +240,10 @@ func (job *monitorJob) runCheck() {
 			}
 
 			if shouldNotify {
-				err := job.executor.dispatcher.NotifyMonitorDown(ctx, monitor.ID, monitor.Name, monitorURL, heartbeat.Ping, heartbeat.Message)
+				notifCtx, notifCancel := context.WithTimeout(jobCtx, 30*time.Second)
+				err := job.executor.dispatcher.NotifyMonitorDown(notifCtx, monitor.UserID, monitor.ID, monitor.Name, monitorURL, heartbeat.Ping, heartbeat.Message)
+				notifCancel()
+				job.notifiedDown = true
 				if err != nil {
 					log.Printf("Failed to send down notification for monitor %d: %v", monitor.ID, err)
 				} else {
@@ -223,17 +255,20 @@ func (job *monitorJob) runCheck() {
 					monitor.Name, monitor.ID, job.consecutiveFailures, resendInterval)
 			}
 		} else if heartbeat.Status == StatusUp {
-			// Monitor came back up - reset consecutive failures and send notification if was down
-			if job.consecutiveFailures > 0 {
-				err := job.executor.dispatcher.NotifyMonitorUp(ctx, monitor.ID, monitor.Name, monitorURL, heartbeat.Ping, heartbeat.Message)
+			// Monitor came back up - only notify UP if a DOWN notification was sent
+			if job.notifiedDown {
+				notifCtx, notifCancel := context.WithTimeout(jobCtx, 30*time.Second)
+				err := job.executor.dispatcher.NotifyMonitorUp(notifCtx, monitor.UserID, monitor.ID, monitor.Name, monitorURL, heartbeat.Ping, heartbeat.Message)
+				notifCancel()
 				if err != nil {
 					log.Printf("Failed to send up notification for monitor %d: %v", monitor.ID, err)
 				} else {
 					log.Printf("Sent UP notification for monitor %s (ID: %d) after %d failures",
 						monitor.Name, monitor.ID, job.consecutiveFailures)
 				}
-				job.consecutiveFailures = 0 // Reset counter
+				job.notifiedDown = false
 			}
+			job.consecutiveFailures = 0 // Reset counter
 		}
 	}
 

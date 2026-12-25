@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"time"
 
 	"github.com/fuomag9/uptime-kabomba/internal/netsec"
@@ -26,7 +27,7 @@ func (t *TCPMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, e
 		Time:      time.Now(),
 	}
 
-	// Parse host:port from URL
+	// Parse host from URL
 	host := monitor.URL
 	if host == "" {
 		heartbeat.Status = StatusDown
@@ -40,16 +41,27 @@ func (t *TCPMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, e
 		port = int(p)
 	}
 
-	// Construct address
-	address := fmt.Sprintf("%s:%d", host, port)
+	// Determine network based on IP version preference
+	network := GetNetworkForIPVersion("tcp", monitor.IPVersion)
+
+	// Re-resolve and validate the target IP atomically at check time to
+	// prevent DNS-rebinding SSRF bypasses.
+	cfg := GetConfig()
+	ssrfProtection := netsec.NewSSRFProtection(cfg.AllowPrivateIPs, cfg.AllowMetadataEndpoints)
+	ip, err := ssrfProtection.ResolveHostContext(ctx, host, network)
+	if err != nil {
+		heartbeat.Status = StatusDown
+		heartbeat.Message = fmt.Sprintf("Host validation failed: %v", err)
+		return heartbeat, nil
+	}
+
+	// Construct address safely for both IPv4 and IPv6 literals
+	address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 
 	// Create dialer with timeout
 	dialer := &net.Dialer{
 		Timeout: time.Duration(monitor.Timeout) * time.Second,
 	}
-
-	// Determine network based on IP version preference
-	network := GetNetworkForIPVersion("tcp", monitor.IPVersion)
 
 	// Measure connection time
 	start := time.Now()

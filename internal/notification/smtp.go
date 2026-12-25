@@ -2,9 +2,13 @@ package notification
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // SMTPProvider sends email notifications
@@ -41,9 +45,9 @@ func (s *SMTPProvider) Send(ctx context.Context, notification *Notification, mes
 		return fmt.Errorf("missing required SMTP configuration")
 	}
 
-	if err := validateOutboundHost(host); err != nil {
-		return err
-	}
+	// Sanitize header values to prevent SMTP header injection.
+	from = sanitizeEmailContent(from)
+	to = sanitizeEmailContent(to)
 
 	// Default port
 	if port == 0 {
@@ -52,6 +56,12 @@ func (s *SMTPProvider) Send(ctx context.Context, notification *Notification, mes
 		} else {
 			port = 25
 		}
+	}
+
+	// Resolve and validate host atomically (pins IP against DNS rebinding).
+	ip, err := resolveOutboundHostContext(ctx, host)
+	if err != nil {
+		return err
 	}
 
 	// Build email message
@@ -67,23 +77,87 @@ func (s *SMTPProvider) Send(ctx context.Context, notification *Notification, mes
 	msg += body
 
 	// Parse recipient addresses
-	recipients := strings.Split(to, ",")
-	for i, r := range recipients {
-		recipients[i] = strings.TrimSpace(r)
+	rawRecipients := strings.Split(to, ",")
+	recipients := make([]string, 0, len(rawRecipients))
+	for _, r := range rawRecipients {
+		r = sanitizeEmailContent(r)
+		if r != "" {
+			recipients = append(recipients, r)
+		}
+	}
+	if len(recipients) == 0 {
+		return fmt.Errorf("no valid recipient email addresses")
 	}
 
-	// Send email
-	addr := fmt.Sprintf("%s:%d", host, int(port))
-
-	var auth smtp.Auth
-	if username != "" && password != "" {
-		auth = smtp.PlainAuth("", username, password, host)
-	}
-
-	err := smtp.SendMail(addr, auth, from, recipients, []byte(msg))
+	// Dial with context and timeout using the validated IP literal.
+	addr := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("failed to send email: %w", err)
+		return fmt.Errorf("failed to connect to SMTP server: %w", err)
 	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+
+	tlsConfig := &tls.Config{ServerName: host}
+	implicitTLS := int(port) == 465
+	if implicitTLS {
+		tlsConn := tls.Client(conn, tlsConfig)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return fmt.Errorf("SMTP TLS handshake failed: %w", err)
+		}
+		conn = tlsConn
+	}
+
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return fmt.Errorf("failed to create SMTP client: %w", err)
+	}
+	defer c.Close()
+
+	if !implicitTLS {
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(tlsConfig); err != nil {
+				return fmt.Errorf("SMTP STARTTLS failed: %w", err)
+			}
+		} else if useTLS {
+			return fmt.Errorf("SMTP server does not support STARTTLS")
+		}
+	}
+
+	if username != "" && password != "" {
+		auth := smtp.PlainAuth("", username, password, host)
+		if err := c.Auth(auth); err != nil {
+			return fmt.Errorf("SMTP authentication failed: %w", err)
+		}
+	}
+
+	if err := c.Mail(from); err != nil {
+		return fmt.Errorf("SMTP MAIL FROM failed: %w", err)
+	}
+	for _, rcpt := range recipients {
+		if err := c.Rcpt(rcpt); err != nil {
+			return fmt.Errorf("SMTP RCPT TO failed: %w", err)
+		}
+	}
+	w, err := c.Data()
+	if err != nil {
+		return fmt.Errorf("SMTP DATA failed: %w", err)
+	}
+	if _, err := w.Write([]byte(msg)); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("failed to write email body: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("failed to finalize email body: %w", err)
+	}
+	_ = c.Quit()
 
 	return nil
 }
@@ -92,6 +166,9 @@ func (s *SMTPProvider) Validate(config map[string]interface{}) error {
 	host, ok := config["smtp_host"].(string)
 	if !ok || host == "" {
 		return fmt.Errorf("smtp_host is required")
+	}
+	if err := validateOutboundHost(host); err != nil {
+		return err
 	}
 
 	from, ok := config["from_email"].(string)

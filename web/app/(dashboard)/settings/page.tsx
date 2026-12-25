@@ -34,7 +34,7 @@ export default function SettingsPage() {
       try {
         const [currentUser, config, settings] = await Promise.all([
           apiClient.getCurrentUser(),
-          apiClient.getOAuthConfig(),
+          apiClient.getOAuthConfig().catch(() => ({ enabled: false })),
           apiClient.getUserSettings(),
         ]);
         setUser(currentUser);
@@ -98,7 +98,7 @@ export default function SettingsPage() {
   };
 
   const handleLinkOAuth = () => {
-    window.location.href = '/api/auth/oauth/authorize';
+    window.location.href = apiClient.getOAuthAuthorizeUrl();
   };
 
   if (loading) {

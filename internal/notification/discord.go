@@ -109,7 +109,8 @@ func (d *DiscordProvider) Send(ctx context.Context, notification *Notification, 
 
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send Discord webhook: %w", err)
@@ -127,6 +128,9 @@ func (d *DiscordProvider) Validate(config map[string]interface{}) error {
 	webhookURL, ok := config["webhook_url"].(string)
 	if !ok || webhookURL == "" {
 		return fmt.Errorf("webhook_url is required")
+	}
+	if err := validateOutboundURL(webhookURL); err != nil {
+		return err
 	}
 
 	return nil

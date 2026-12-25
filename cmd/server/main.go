@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -21,7 +22,39 @@ import (
 	"github.com/fuomag9/uptime-kabomba/internal/websocket"
 )
 
+func runHealthcheck() int {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	token := os.Getenv("HEALTH_TOKEN")
+	req, err := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%s/health", port), nil)
+	if err != nil {
+		return 1
+	}
+	req.Header.Set("X-Health-Token", token)
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
+}
+
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "Run container healthcheck against local server and exit")
+	flag.Parse()
+	if *healthcheck {
+		os.Exit(runHealthcheck())
+	}
+
+	appCtx, appCancel := context.WithCancel(context.Background())
+	defer appCancel()
+
 	// Load configuration
 	cfg := config.Load()
 
@@ -58,6 +91,7 @@ func main() {
 	// Initialize WebSocket hub with allowed origins for security
 	hub := websocket.NewHub(cfg.JWTSecret, cfg.CORSOrigins, db)
 	go hub.Run()
+	defer hub.Stop()
 
 	// Initialize notification dispatcher
 	dispatcher := notification.NewDispatcher(db)
@@ -94,15 +128,15 @@ func main() {
 	// Initialize job scheduler
 	scheduler := jobs.NewScheduler(db, cfg.ScreenshotStoragePath)
 	scheduler.Start()
+	defer scheduler.Stop()
 
 	// Start OAuth cleanup job if OAuth is enabled
 	if cfg.OAuth != nil && cfg.OAuth.Enabled {
-		oauth.StartCleanupJob(db)
+		oauth.StartCleanupJob(appCtx, db)
 	}
-	defer scheduler.Stop()
 
 	// Setup API router
-	router := api.NewRouter(cfg, db, hub, executor, dispatcher)
+	router := api.NewRouter(appCtx, cfg, db, hub, executor, dispatcher)
 
 	// Create HTTP server
 	server := &http.Server{

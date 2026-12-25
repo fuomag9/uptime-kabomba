@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/fuomag9/uptime-kabomba/internal/netsec"
 )
+
+const maxHTTPKeywordBodyBytes = 10 << 20 // 10 MiB
 
 // HTTPMonitor implements HTTP/HTTPS monitoring.
 // certLoader may be nil; if nil, mTLS is unavailable.
@@ -76,6 +79,10 @@ func (h *HTTPMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, 
 	invertKeyword := h.getConfigBool(monitor, "invert_keyword", false)
 	ignoreTLS := h.getConfigBool(monitor, "ignore_tls", false)
 	followRedirects := h.getConfigBool(monitor, "follow_redirects", true)
+	maxRedirects := h.getConfigInt(monitor, "max_redirects", 10)
+	if !followRedirects {
+		maxRedirects = 0
+	}
 
 	// Load client certificate if configured
 	var tlsCerts []tls.Certificate
@@ -89,6 +96,14 @@ func (h *HTTPMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, 
 				certID = int(v)
 			case int:
 				certID = v
+			case string:
+				if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+					certID = parsed
+				}
+			case json.Number:
+				if parsed, err := strconv.Atoi(v.String()); err == nil {
+					certID = parsed
+				}
 			}
 			if certID > 0 {
 				certRecord, err := h.certLoader.LoadCertificate(ctx, certID, monitor.UserID)
@@ -128,41 +143,48 @@ func (h *HTTPMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, 
 	checkCfg := GetConfig()
 	ssrfProtection := netsec.NewSSRFProtection(checkCfg.AllowPrivateIPs, checkCfg.AllowMetadataEndpoints)
 
-	// Create HTTP client with IP version support
-	client := &http.Client{
-		Timeout: time.Duration(monitor.Timeout) * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, fmt.Errorf("invalid address %q: %w", addr, err)
-				}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid address %q: %w", addr, err)
+			}
 
-				ip, err := ssrfProtection.ResolveHost(host)
-				if err != nil {
-					return nil, err
-				}
+			// Determine network based on IP version preference BEFORE resolving
+			// so the validated IP matches the dialed address family.
+			dialNet := GetNetworkForIPVersion(network, monitor.IPVersion)
+			ip, err := ssrfProtection.ResolveHostContext(ctx, host, dialNet)
+			if err != nil {
+				return nil, err
+			}
 
-				// Determine network based on IP version preference
-				network = GetNetworkForIPVersion(network, monitor.IPVersion)
-				dialer := &net.Dialer{
-					Timeout: time.Duration(monitor.Timeout) * time.Second,
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			},
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: ignoreTLS,
-				Certificates:       tlsCerts,
-				RootCAs:            rootCAs,
-			},
+			dialer := &net.Dialer{
+				Timeout: time.Duration(monitor.Timeout) * time.Second,
+			}
+			return dialer.DialContext(ctx, dialNet, net.JoinHostPort(ip.String(), port))
+		},
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: ignoreTLS,
+			Certificates:       tlsCerts,
+			RootCAs:            rootCAs,
 		},
 	}
+	defer transport.CloseIdleConnections()
 
-	// Disable redirects if needed
-	if !followRedirects {
-		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+	// Create HTTP client with IP version support and redirect limit
+	client := &http.Client{
+		Timeout:   time.Duration(monitor.Timeout) * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if maxRedirects <= 0 {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			return nil
+		},
 	}
 
 	// Create request
@@ -208,9 +230,9 @@ func (h *HTTPMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, 
 		return heartbeat, nil
 	}
 
-	// Check keyword if specified
+	// Check keyword if specified (cap body read to prevent OOM DoS)
 	if keyword != "" {
-		bodyBytes, err := io.ReadAll(resp.Body)
+		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPKeywordBodyBytes))
 		if err != nil {
 			heartbeat.Message = fmt.Sprintf("Failed to read response body: %v", err)
 			return heartbeat, nil

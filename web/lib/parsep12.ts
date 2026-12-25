@@ -44,33 +44,56 @@ export function parseP12(binaryString: string, password: string): ParsedP12 {
   const keyBagList = keyBags[forge.pki.oids.pkcs8ShroudedKeyBag] ?? [];
 
   // Fallback: unencrypted keyBag
-  let privateKey: forge.pki.PrivateKey | null = null;
+  let keyBag: forge.pkcs12.Bag | null = null;
   if (keyBagList.length > 0 && keyBagList[0].key) {
-    privateKey = keyBagList[0].key;
+    keyBag = keyBagList[0];
   } else {
     const plainKeyBags = p12.getBags({ bagType: forge.pki.oids.keyBag });
     const plainKeyList = plainKeyBags[forge.pki.oids.keyBag] ?? [];
     if (plainKeyList.length > 0 && plainKeyList[0].key) {
-      privateKey = plainKeyList[0].key;
+      keyBag = plainKeyList[0];
     }
   }
 
+  const privateKey = keyBag?.key ?? null;
   if (!privateKey) {
     throw new P12ParseError(
       'No private key found in file — only client certificates with keys are supported'
     );
   }
 
-  // First cert is the client cert; subsequent certs are CA chain
-  const clientCert = certBagList[0].cert;
+  // Match the leaf certificate to the private key via localKeyId or RSA modulus
+  const validCertBags = certBagList.filter((bag): bag is forge.pkcs12.Bag & { cert: forge.pki.Certificate } => Boolean(bag.cert));
+  let leafIndex = -1;
+
+  const keyLocalKeyId = keyBag?.attributes?.localKeyId?.[0];
+  if (keyLocalKeyId) {
+    leafIndex = validCertBags.findIndex(
+      (bag) => bag.attributes?.localKeyId?.[0] === keyLocalKeyId
+    );
+  }
+
+  if (leafIndex === -1 && 'n' in privateKey && privateKey.n) {
+    const keyModulus = (privateKey as forge.pki.rsa.PrivateKey).n.toString(16);
+    leafIndex = validCertBags.findIndex((bag) => {
+      const pub = bag.cert.publicKey as Partial<forge.pki.rsa.PublicKey>;
+      return pub.n && pub.n.toString(16) === keyModulus;
+    });
+  }
+
+  if (leafIndex === -1) {
+    leafIndex = 0;
+  }
+
+  const clientCert = validCertBags[leafIndex].cert;
   const certPem = forge.pki.certificateToPem(clientCert);
   const keyPem = forge.pki.privateKeyToPem(privateKey);
 
-  // Use first CA cert if present (index 1+)
-  let caPem = '';
-  if (certBagList.length > 1 && certBagList[1].cert) {
-    caPem = forge.pki.certificateToPem(certBagList[1].cert);
-  }
+  // Concatenate all remaining certificates as the CA chain
+  const caCerts = validCertBags
+    .filter((_, idx) => idx !== leafIndex)
+    .map((bag) => forge.pki.certificateToPem(bag.cert));
+  const caPem = caCerts.join('\n');
 
   return { certPem, keyPem, caPem };
 }

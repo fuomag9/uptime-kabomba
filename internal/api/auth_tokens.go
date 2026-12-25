@@ -196,13 +196,15 @@ func revokeAllRefreshTokensForUser(db *gorm.DB, userID int) {
 }
 
 // isAccessTokenRevoked reports whether jti is on the revocation list.
-func isAccessTokenRevoked(db *gorm.DB, jti string) bool {
+func isAccessTokenRevoked(db *gorm.DB, jti string) (bool, error) {
 	if jti == "" {
-		return false
+		return false, fmt.Errorf("missing jti")
 	}
 	var count int64
-	db.Model(&models.RevokedAccessToken{}).Where("jti = ?", jti).Count(&count)
-	return count > 0
+	if err := db.Model(&models.RevokedAccessToken{}).Where("jti = ?", jti).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // parseAccessTokenClaims parses and validates tokenString as an HS256 JWT

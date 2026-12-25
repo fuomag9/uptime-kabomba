@@ -87,7 +87,8 @@ func (p *PagerDutyProvider) Send(ctx context.Context, notification *Notification
 
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send PagerDuty event: %w", err)

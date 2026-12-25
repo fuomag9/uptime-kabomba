@@ -1,4 +1,5 @@
 // WebSocket client for real-time updates
+import { apiClient } from '@/lib/api';
 
 function getWebSocketURL(): string {
   if (typeof window === 'undefined') return '';
@@ -26,30 +27,45 @@ export type MessageHandler = (message: WebSocketMessage) => void;
 export class WebSocketClient {
   private ws: WebSocket | null = null;
   private listeners: Map<string, Set<MessageHandler>> = new Map();
-  private reconnectTimer?: NodeJS.Timeout;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
   private connected = false;
+  private intentionalClose = false;
 
   // Authentication is via the access_token HttpOnly cookie, which the
   // browser attaches to the WS handshake request automatically - no token
   // needs to be (or can be) passed from JS.
   connect() {
     if (typeof window === 'undefined') return; // Don't connect on server side
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.CONNECTING ||
+        this.ws.readyState === WebSocket.OPEN)
+    ) {
+      return;
+    }
+
+    this.intentionalClose = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
 
     const url = getWebSocketURL();
 
     try {
-      this.ws = new WebSocket(url);
+      const socket = new WebSocket(url);
+      this.ws = socket;
 
-      this.ws.onopen = () => {
+      socket.onopen = () => {
         console.log('WebSocket connected');
         this.connected = true;
         this.reconnectAttempts = 0;
         this.emit('connected', {});
       };
 
-      this.ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
         try {
           const message: WebSocketMessage = JSON.parse(event.data);
           this.emit(message.type, message.payload);
@@ -58,16 +74,21 @@ export class WebSocketClient {
         }
       };
 
-      this.ws.onerror = (error) => {
+      socket.onerror = (error) => {
         console.error('WebSocket error:', error);
         this.emit('error', { error });
       };
 
-      this.ws.onclose = () => {
+      socket.onclose = () => {
         console.log('WebSocket disconnected');
+        if (this.ws === socket) {
+          this.ws = null;
+        }
         this.connected = false;
         this.emit('disconnected', {});
-        this.attemptReconnect();
+        if (!this.intentionalClose) {
+          this.attemptReconnect();
+        }
       };
     } catch (err) {
       console.error('Failed to create WebSocket:', err);
@@ -76,6 +97,7 @@ export class WebSocketClient {
   }
 
   private attemptReconnect() {
+    if (this.intentionalClose) return;
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       console.error('Max reconnection attempts reached');
       return;
@@ -86,22 +108,36 @@ export class WebSocketClient {
 
     console.log(`Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
 
-    this.reconnectTimer = setTimeout(() => {
-      this.connect();
+    this.reconnectTimer = setTimeout(async () => {
+      if (this.intentionalClose) return;
+      // Refresh auth cookies before reconnecting so expired 15m access tokens recover.
+      await apiClient.refreshSession();
+      if (!this.intentionalClose) {
+        this.connect();
+      }
     }, delay);
   }
 
   disconnect() {
+    this.intentionalClose = true;
+    this.reconnectAttempts = 0;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
     }
 
     if (this.ws) {
-      this.ws.close();
+      const socket = this.ws;
       this.ws = null;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      socket.close();
     }
 
     this.connected = false;
+    this.emit('disconnected', {});
   }
 
   on(event: string, handler: MessageHandler) {

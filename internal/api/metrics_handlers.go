@@ -16,9 +16,10 @@ import (
 
 // escapePrometheusLabel escapes special characters in Prometheus label values
 func escapePrometheusLabel(s string) string {
-	// Replace backslashes first, then quotes and newlines
+	// Replace backslashes first, then quotes and newlines/CRs
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", `\n`)
 	return s
 }
@@ -36,79 +37,125 @@ func HandlePrometheusMetrics(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 
 		// Get all monitors
 		var monitors []struct {
-			ID       int    `gorm:"column:id"`
-			Name     string `gorm:"column:name"`
-			Type     string `gorm:"column:type"`
-			URL      string `gorm:"column:url"`
-			Active   bool   `gorm:"column:active"`
-			UserID   int    `gorm:"column:user_id"`
+			ID     int    `gorm:"column:id"`
+			Name   string `gorm:"column:name"`
+			Type   string `gorm:"column:type"`
+			Active bool   `gorm:"column:active"`
+			UserID int    `gorm:"column:user_id"`
 		}
 
 		if err := db.Model(&models.Monitor{}).
-			Select("id, name, type, url, active, user_id").
+			Select("id, name, type, active, user_id").
 			Find(&monitors).Error; err != nil {
 			http.Error(w, "Failed to fetch monitors", http.StatusInternalServerError)
 			return
 		}
 
-		calculator := uptime.NewCalculator(db)
+		// Batch latest heartbeats and 24h uptime stats to avoid 2N+1 queries
+		latestByMonitor := make(map[int]models.Heartbeat, len(monitors))
+		statsByMonitor := make(map[int]*uptime.UptimeStats, len(monitors))
+		if len(monitors) > 0 {
+			monitorIDs := make([]int, len(monitors))
+			for i, m := range monitors {
+				monitorIDs[i] = m.ID
+			}
 
-		// Write metrics header
+			var latestRows []models.Heartbeat
+			if err := db.Raw(`
+				SELECT DISTINCT ON (monitor_id) monitor_id, status, ping
+				FROM heartbeats
+				WHERE monitor_id IN ?
+				ORDER BY monitor_id, time DESC, id DESC
+			`, monitorIDs).Scan(&latestRows).Error; err == nil {
+				for _, hb := range latestRows {
+					latestByMonitor[hb.MonitorID] = hb
+				}
+			}
+
+			endTime := time.Now().UTC()
+			startTime := endTime.Add(-24 * time.Hour)
+			type uptimeRow struct {
+				MonitorID   int `gorm:"column:monitor_id"`
+				TotalChecks int `gorm:"column:total_checks"`
+				UpChecks    int `gorm:"column:up_checks"`
+			}
+			var uRows []uptimeRow
+			if err := db.Raw(`
+				SELECT
+					monitor_id,
+					COALESCE(SUM(CASE WHEN status IN (0, 1) THEN 1 ELSE 0 END), 0) AS total_checks,
+					COALESCE(SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END), 0) AS up_checks
+				FROM heartbeats
+				WHERE monitor_id IN ? AND time >= ? AND time <= ?
+				GROUP BY monitor_id
+			`, monitorIDs, startTime, endTime).Scan(&uRows).Error; err == nil {
+				for _, row := range uRows {
+					pct := 0.0
+					if row.TotalChecks > 0 {
+						pct = (float64(row.UpChecks) / float64(row.TotalChecks)) * 100
+					}
+					statsByMonitor[row.MonitorID] = &uptime.UptimeStats{
+						MonitorID:        row.MonitorID,
+						UptimePercentage: pct,
+						TotalChecks:      row.TotalChecks,
+						UpChecks:         row.UpChecks,
+					}
+				}
+			}
+		}
+
+		// Precompute label strings once
+		labelStrings := make([]string, len(monitors))
+		for i, m := range monitors {
+			labelStrings[i] = fmt.Sprintf(`monitor_id="%d",monitor_name="%s",monitor_type="%s",user_id="%d"`,
+				m.ID, escapePrometheusLabel(m.Name), escapePrometheusLabel(m.Type), m.UserID)
+		}
+
+		// Emit samples grouped by metric family (strict Prometheus format)
 		fmt.Fprintln(w, "# HELP uptime_monitor_up Monitor status (1 = up, 0 = down)")
 		fmt.Fprintln(w, "# TYPE uptime_monitor_up gauge")
+		for i, m := range monitors {
+			status := 0
+			if hb, ok := latestByMonitor[m.ID]; ok && hb.Status == 1 {
+				status = 1
+			}
+			fmt.Fprintf(w, "uptime_monitor_up{%s} %d\n", labelStrings[i], status)
+		}
 
 		fmt.Fprintln(w, "# HELP uptime_monitor_ping_ms Monitor response time in milliseconds")
 		fmt.Fprintln(w, "# TYPE uptime_monitor_ping_ms gauge")
+		for i, m := range monitors {
+			ping := 0
+			if hb, ok := latestByMonitor[m.ID]; ok {
+				ping = hb.Ping
+			}
+			fmt.Fprintf(w, "uptime_monitor_ping_ms{%s} %d\n", labelStrings[i], ping)
+		}
 
 		fmt.Fprintln(w, "# HELP uptime_monitor_uptime_percentage Monitor uptime percentage (24h)")
 		fmt.Fprintln(w, "# TYPE uptime_monitor_uptime_percentage gauge")
+		for i, m := range monitors {
+			if stats, ok := statsByMonitor[m.ID]; ok {
+				fmt.Fprintf(w, "uptime_monitor_uptime_percentage{%s} %.2f\n", labelStrings[i], stats.UptimePercentage)
+			}
+		}
 
 		fmt.Fprintln(w, "# HELP uptime_monitor_total_checks Total number of checks (24h)")
-		fmt.Fprintln(w, "# TYPE uptime_monitor_total_checks counter")
+		fmt.Fprintln(w, "# TYPE uptime_monitor_total_checks gauge")
+		for i, m := range monitors {
+			if stats, ok := statsByMonitor[m.ID]; ok {
+				fmt.Fprintf(w, "uptime_monitor_total_checks{%s} %d\n", labelStrings[i], stats.TotalChecks)
+			}
+		}
 
 		fmt.Fprintln(w, "# HELP uptime_monitor_active Monitor active status")
 		fmt.Fprintln(w, "# TYPE uptime_monitor_active gauge")
-
-		// Write metrics for each monitor
-		for _, monitor := range monitors {
-			labels := fmt.Sprintf(`monitor_id="%d",monitor_name="%s",monitor_type="%s",user_id="%d"`,
-				monitor.ID, escapePrometheusLabel(monitor.Name), escapePrometheusLabel(monitor.Type), monitor.UserID)
-
-			// Get latest heartbeat
-			var heartbeat models.Heartbeat
-			err := db.Where("monitor_id = ?", monitor.ID).
-				Order("time DESC").
-				Limit(1).
-				First(&heartbeat).Error
-			if err == nil {
-				// Monitor status
-				status := 0
-				if heartbeat.Status == 1 {
-					status = 1
-				}
-				fmt.Fprintf(w, "uptime_monitor_up{%s} %d\n", labels, status)
-
-				// Monitor ping
-				fmt.Fprintf(w, "uptime_monitor_ping_ms{%s} %d\n", labels, heartbeat.Ping)
-			} else {
-				// No heartbeat data
-				fmt.Fprintf(w, "uptime_monitor_up{%s} 0\n", labels)
-				fmt.Fprintf(w, "uptime_monitor_ping_ms{%s} 0\n", labels)
-			}
-
-			// Get 24h uptime stats
-			stats, err := calculator.Calculate24HourUptime(monitor.ID)
-			if err == nil {
-				fmt.Fprintf(w, "uptime_monitor_uptime_percentage{%s} %.2f\n", labels, stats.UptimePercentage)
-				fmt.Fprintf(w, "uptime_monitor_total_checks{%s} %d\n", labels, stats.TotalChecks)
-			}
-
-			// Monitor active status
+		for i, m := range monitors {
 			activeValue := 0
-			if monitor.Active {
+			if m.Active {
 				activeValue = 1
 			}
-			fmt.Fprintf(w, "uptime_monitor_active{%s} %d\n", labels, activeValue)
+			fmt.Fprintf(w, "uptime_monitor_active{%s} %d\n", labelStrings[i], activeValue)
 		}
 
 		// System metrics
@@ -116,7 +163,6 @@ func HandlePrometheusMetrics(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 		fmt.Fprintln(w, "# TYPE uptime_system_total_monitors gauge")
 		fmt.Fprintf(w, "uptime_system_total_monitors %d\n", len(monitors))
 
-		// Count active monitors
 		activeCount := 0
 		for _, m := range monitors {
 			if m.Active {
@@ -127,11 +173,11 @@ func HandlePrometheusMetrics(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 		fmt.Fprintln(w, "# TYPE uptime_system_active_monitors gauge")
 		fmt.Fprintf(w, "uptime_system_active_monitors %d\n", activeCount)
 
-		// Heartbeat count (total in database)
+		// Estimated heartbeat count from pg_class avoids full table scan per scrape
 		var totalHeartbeats int64
-		db.Model(&models.Heartbeat{}).Count(&totalHeartbeats)
-		fmt.Fprintln(w, "# HELP uptime_system_total_heartbeats Total heartbeats recorded")
-		fmt.Fprintln(w, "# TYPE uptime_system_total_heartbeats counter")
+		db.Raw("SELECT GREATEST(reltuples::bigint, 0) FROM pg_class WHERE relname = 'heartbeats'").Scan(&totalHeartbeats)
+		fmt.Fprintln(w, "# HELP uptime_system_total_heartbeats Estimated total heartbeats recorded")
+		fmt.Fprintln(w, "# TYPE uptime_system_total_heartbeats gauge")
 		fmt.Fprintf(w, "uptime_system_total_heartbeats %d\n", totalHeartbeats)
 
 		// Database size (PostgreSQL)

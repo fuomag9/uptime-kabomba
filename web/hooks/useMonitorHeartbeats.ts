@@ -49,6 +49,11 @@ function getSnapshot() {
   return heartbeatState;
 }
 
+export function clearHeartbeatState() {
+  heartbeatState.clear();
+  notifyListeners();
+}
+
 // Hook to get a specific monitor's heartbeat (lightweight — no Map copy)
 export function useMonitorHeartbeat(monitorId: number) {
   const [heartbeat, setHeartbeat] = useState<HeartbeatState | undefined>(
@@ -56,6 +61,10 @@ export function useMonitorHeartbeat(monitorId: number) {
   );
 
   useEffect(() => {
+    // Immediately sync state when monitorId changes so the previous monitor's
+    // heartbeat is never shown.
+    setHeartbeat(heartbeatState.get(monitorId));
+
     const listener = () => {
       const current = heartbeatState.get(monitorId);
       setHeartbeat(prev => {

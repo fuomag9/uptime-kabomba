@@ -4,12 +4,18 @@ services:
     image: postgres:16-alpine
     container_name: uptime-kabomba-postgres
     environment:
-      - POSTGRES_DB=uptime
-      - POSTGRES_USER=uptime
-      - POSTGRES_PASSWORD=secret
+      - POSTGRES_DB=${POSTGRES_DB:-uptime}
+      - POSTGRES_USER=${POSTGRES_USER:-uptime}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-secret}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-uptime} -d ${POSTGRES_DB:-uptime}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 
   # Backend API
   backend:
@@ -32,7 +38,7 @@ services:
       - METRICS_TOKEN=${METRICS_TOKEN:?METRICS_TOKEN must be set}
       - HEALTH_TOKEN=${HEALTH_TOKEN:?HEALTH_TOKEN must be set}
       - ENVIRONMENT=${ENVIRONMENT:-production}
-      - JWT_SECRET=${JWT_SECRET}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - APP_URL=${APP_URL:-http://localhost:3000}
       - OAUTH_ISSUER=${OAUTH_ISSUER}
       - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}
@@ -55,9 +61,10 @@ services:
       - screenshot-data:/app/data/screenshots
     restart: unless-stopped
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "--header", "X-Health-Token: ${HEALTH_TOKEN:?HEALTH_TOKEN must be set}", "http://localhost:8080/health"]
+      test: ["CMD", "./uptime-kabomba-server", "-healthcheck"]
       interval: 30s
       timeout: 3s
       retries: 3

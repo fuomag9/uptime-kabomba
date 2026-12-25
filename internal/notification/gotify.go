@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -69,16 +71,17 @@ func (g *GotifyProvider) Send(ctx context.Context, notification *Notification, m
 	}
 
 	// Send to Gotify server
-	url := fmt.Sprintf("%s/message?token=%s", serverURL, appToken)
+	reqURL := fmt.Sprintf("%s/message?token=%s", strings.TrimRight(serverURL, "/"), url.QueryEscape(appToken))
 
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(payloadBytes))
+	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewBuffer(payloadBytes))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send Gotify notification: %w", err)
@@ -96,6 +99,9 @@ func (g *GotifyProvider) Validate(config map[string]interface{}) error {
 	serverURL, ok := config["server_url"].(string)
 	if !ok || serverURL == "" {
 		return fmt.Errorf("server_url is required")
+	}
+	if err := validateOutboundURL(serverURL); err != nil {
+		return err
 	}
 
 	appToken, ok := config["app_token"].(string)

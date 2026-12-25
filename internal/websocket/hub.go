@@ -32,6 +32,19 @@ type Client struct {
 	Conn   *websocket.Conn
 	Hub    *Hub
 	Send   chan []byte
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (c *Client) trySend(data []byte) bool {
+	select {
+	case c.Send <- data:
+		return true
+	case <-c.ctx.Done():
+		return false
+	default:
+		return false
+	}
 }
 
 // broadcastMessage pairs an encoded message with the user it's scoped to.
@@ -46,6 +59,8 @@ type Hub struct {
 	broadcast      chan broadcastMessage
 	register       chan *Client
 	unregister     chan *Client
+	done           chan struct{}
+	stopOnce       sync.Once
 	mu             sync.RWMutex
 	jwtSecret      string
 	allowedOrigins []string
@@ -59,16 +74,33 @@ func NewHub(jwtSecret string, allowedOrigins []string, db *gorm.DB) *Hub {
 		broadcast:      make(chan broadcastMessage, 256),
 		register:       make(chan *Client),
 		unregister:     make(chan *Client),
+		done:           make(chan struct{}),
 		jwtSecret:      jwtSecret,
 		allowedOrigins: allowedOrigins,
 		db:             db,
 	}
 }
 
+// Stop gracefully shuts down the Hub and disconnects all active clients.
+func (h *Hub) Stop() {
+	h.stopOnce.Do(func() {
+		close(h.done)
+	})
+}
+
 // Run starts the hub
 func (h *Hub) Run() {
 	for {
 		select {
+		case <-h.done:
+			h.mu.Lock()
+			for client := range h.clients {
+				client.cancel()
+				delete(h.clients, client)
+			}
+			h.mu.Unlock()
+			return
+
 		case client := <-h.register:
 			h.mu.Lock()
 			h.clients[client] = true
@@ -79,13 +111,13 @@ func (h *Hub) Run() {
 			h.mu.Lock()
 			if _, ok := h.clients[client]; ok {
 				delete(h.clients, client)
-				close(client.Send)
+				client.cancel()
 				log.Printf("WebSocket client disconnected: %s", client.ID)
 			}
 			h.mu.Unlock()
 
 		case message := <-h.broadcast:
-			h.mu.RLock()
+			h.mu.Lock()
 			for client := range h.clients {
 				// A monitor's events only ever go to the user who owns it -
 				// every other connected client (any authenticated user, per
@@ -93,14 +125,12 @@ func (h *Hub) Run() {
 				if client.UserID != message.recipientUserID {
 					continue
 				}
-				select {
-				case client.Send <- message.data:
-				default:
-					close(client.Send)
+				if !client.trySend(message.data) {
 					delete(h.clients, client)
+					client.cancel()
 				}
 			}
-			h.mu.RUnlock()
+			h.mu.Unlock()
 		}
 	}
 }
@@ -127,7 +157,12 @@ func (h *Hub) BroadcastToUser(recipientUserID int, msgType string, payload inter
 		return err
 	}
 
-	h.broadcast <- broadcastMessage{recipientUserID: recipientUserID, data: msgJSON}
+	select {
+	case h.broadcast <- broadcastMessage{recipientUserID: recipientUserID, data: msgJSON}:
+	case <-h.done:
+	default:
+		log.Println("WebSocket broadcast buffer full, dropping message")
+	}
 	return nil
 }
 
@@ -209,14 +244,20 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reject tokens revoked before their natural expiry (see HandleLogout).
-	if jti != "" {
-		var revokedCount int64
-		h.db.Table("revoked_access_tokens").Where("jti = ?", jti).Count(&revokedCount)
-		if revokedCount > 0 {
-			http.Error(w, "Token revoked", http.StatusUnauthorized)
-			return
-		}
+	// Reject tokens without a jti or revoked before their natural expiry (see HandleLogout).
+	if jti == "" {
+		http.Error(w, "Invalid token", http.StatusUnauthorized)
+		return
+	}
+	var revokedCount int64
+	if err := h.db.Table("revoked_access_tokens").Where("jti = ?", jti).Count(&revokedCount).Error; err != nil {
+		log.Printf("WebSocket revocation check failed: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if revokedCount > 0 {
+		http.Error(w, "Token revoked", http.StatusUnauthorized)
+		return
 	}
 
 	// Ensure user exists and is active
@@ -266,6 +307,7 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientID := "user:" + userID
+	clientCtx, clientCancel := context.WithCancel(context.Background())
 
 	client := &Client{
 		ID:     clientID,
@@ -273,9 +315,17 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		Conn:   conn,
 		Hub:    h,
 		Send:   make(chan []byte, 256),
+		ctx:    clientCtx,
+		cancel: clientCancel,
 	}
 
-	h.register <- client
+	select {
+	case h.register <- client:
+	case <-h.done:
+		clientCancel()
+		conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 
 	// Start goroutines for reading and writing
 	go client.writePump()
@@ -285,19 +335,25 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 // readPump reads messages from the WebSocket connection
 func (c *Client) readPump() {
 	defer func() {
-		c.Hub.unregister <- c
+		c.cancel()
+		select {
+		case c.Hub.unregister <- c:
+		case <-c.Hub.done:
+		}
 		c.Conn.Close(websocket.StatusNormalClosure, "")
 	}()
 
-	ctx := context.Background()
 	for {
-		_, message, err := c.Conn.Read(ctx)
+		_, message, err := c.Conn.Read(c.ctx)
 		if err != nil {
+			if c.ctx.Err() != nil {
+				break
+			}
 			// Only log unexpected errors, not normal closures
 			status := websocket.CloseStatus(err)
 			if status == websocket.StatusNormalClosure ||
-			   status == websocket.StatusGoingAway ||
-			   status == websocket.StatusNoStatusRcvd {
+				status == websocket.StatusGoingAway ||
+				status == websocket.StatusNoStatusRcvd {
 				// Normal disconnect - don't log as error
 				break
 			}
@@ -319,18 +375,41 @@ func (c *Client) readPump() {
 
 // writePump writes messages to the WebSocket connection
 func (c *Client) writePump() {
-	ctx := context.Background()
-	for message := range c.Send {
-		err := c.Conn.Write(ctx, websocket.MessageText, message)
-		if err != nil {
-			// Only log unexpected write errors
-			status := websocket.CloseStatus(err)
-			if status != websocket.StatusNormalClosure &&
-			   status != websocket.StatusGoingAway &&
-			   status != websocket.StatusNoStatusRcvd {
-				log.Printf("WebSocket unexpected write error: %v", err)
-			}
+	pingTicker := time.NewTicker(30 * time.Second)
+	defer func() {
+		pingTicker.Stop()
+		c.cancel()
+		c.Conn.Close(websocket.StatusNormalClosure, "")
+	}()
+
+	for {
+		select {
+		case <-c.ctx.Done():
 			return
+		case message := <-c.Send:
+			writeCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+			err := c.Conn.Write(writeCtx, websocket.MessageText, message)
+			cancel()
+			if err != nil {
+				if c.ctx.Err() != nil {
+					return
+				}
+				// Only log unexpected write errors
+				status := websocket.CloseStatus(err)
+				if status != websocket.StatusNormalClosure &&
+					status != websocket.StatusGoingAway &&
+					status != websocket.StatusNoStatusRcvd {
+					log.Printf("WebSocket unexpected write error: %v", err)
+				}
+				return
+			}
+		case <-pingTicker.C:
+			pingCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+			err := c.Conn.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				return
+			}
 		}
 	}
 }
@@ -345,12 +424,12 @@ func (c *Client) handleMessage(msg Message) {
 		// TODO: Implement monitor unsubscription
 		log.Printf("Client %s unsubscribed", c.ID)
 	case "ping":
-		// Respond to ping
+		// Respond to ping without blocking or panicking on closed/evicted client
 		response, _ := json.Marshal(Message{
 			Type:    "pong",
 			Payload: json.RawMessage(`{}`),
 		})
-		c.Send <- response
+		c.trySend(response)
 	default:
 		log.Printf("Unknown message type: %s", msg.Type)
 	}

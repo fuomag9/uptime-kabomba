@@ -79,7 +79,8 @@ func (p *PushoverProvider) Send(ctx context.Context, notification *Notification,
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send Pushover notification: %w", err)

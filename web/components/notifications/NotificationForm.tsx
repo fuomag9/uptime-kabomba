@@ -19,6 +19,17 @@ interface NotificationFormProps {
   onSuccess: () => void;
 }
 
+function defaultConfigForType(providerType: string): Record<string, any> {
+  switch (providerType) {
+    case 'smtp':
+      return { smtp_port: 587 };
+    case 'webhook':
+      return { method: 'POST' };
+    default:
+      return {};
+  }
+}
+
 export default function NotificationForm({
   notification,
   providers,
@@ -29,7 +40,8 @@ export default function NotificationForm({
   const [type, setType] = useState('smtp');
   const [isDefault, setIsDefault] = useState(false);
   const [active, setActive] = useState(true);
-  const [config, setConfig] = useState<Record<string, any>>({});
+  const [config, setConfig] = useState<Record<string, any>>(() => defaultConfigForType('smtp'));
+  const [headersText, setHeadersText] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,11 +52,17 @@ export default function NotificationForm({
       setIsDefault(notification.is_default);
       setActive(notification.active);
       try {
-        const parsedConfig = JSON.parse(notification.config);
+        const parsedConfig = JSON.parse(notification.config) || {};
+        // Keep legacy webhook `url` readable while saving to `webhook_url`
+        if (notification.type === 'webhook' && !parsedConfig.webhook_url && parsedConfig.url) {
+          parsedConfig.webhook_url = parsedConfig.url;
+        }
         setConfig(parsedConfig);
+        setHeadersText(parsedConfig.headers ? JSON.stringify(parsedConfig.headers, null, 2) : '');
       } catch (e) {
         console.error('Failed to parse notification config:', e);
-        setConfig({});
+        setConfig(defaultConfigForType(notification.type));
+        setHeadersText('');
       }
     }
   }, [notification]);
@@ -54,11 +72,33 @@ export default function NotificationForm({
     setLoading(true);
     setError(null);
 
+    const payloadConfig: Record<string, any> = { ...config };
+    if (type === 'webhook') {
+      const trimmedHeaders = headersText.trim();
+      if (trimmedHeaders) {
+        try {
+          const parsedHeaders = JSON.parse(trimmedHeaders);
+          if (!parsedHeaders || typeof parsedHeaders !== 'object' || Array.isArray(parsedHeaders)) {
+            setError('Webhook headers must be a JSON object');
+            setLoading(false);
+            return;
+          }
+          payloadConfig.headers = parsedHeaders;
+        } catch {
+          setError('Webhook headers must be valid JSON');
+          setLoading(false);
+          return;
+        }
+      } else {
+        delete payloadConfig.headers;
+      }
+    }
+
     try {
       const data = {
         name,
         type,
-        config,
+        config: payloadConfig,
         is_default: isDefault,
         active,
       };
@@ -115,8 +155,10 @@ export default function NotificationForm({
               id="notification-type"
               value={type}
               onChange={(e) => {
-                setType(e.target.value);
-                setConfig({});
+                const nextType = e.target.value;
+                setType(nextType);
+                setConfig(defaultConfigForType(nextType));
+                setHeadersText('');
               }}
               className="flex h-8 w-full rounded-lg border border-input bg-transparent px-2.5 py-1 text-base transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm dark:bg-input/30"
               required
@@ -129,7 +171,7 @@ export default function NotificationForm({
             </select>
           </div>
 
-          {renderProviderConfig(type, config, updateConfig)}
+          {renderProviderConfig(type, config, updateConfig, headersText, setHeadersText)}
 
           <div className="flex items-center gap-6">
             <div className="flex items-center gap-2">
@@ -174,7 +216,9 @@ export default function NotificationForm({
 function renderProviderConfig(
   type: string,
   config: Record<string, any>,
-  updateConfig: (key: string, value: any) => void
+  updateConfig: (key: string, value: any) => void,
+  headersText: string,
+  setHeadersText: (value: string) => void
 ) {
   switch (type) {
     case 'smtp':
@@ -196,8 +240,8 @@ function renderProviderConfig(
             <Input
               id="smtp-port"
               type="number"
-              value={config.smtp_port || 587}
-              onChange={(e) => updateConfig('smtp_port', parseInt(e.target.value))}
+              value={config.smtp_port ?? 587}
+              onChange={(e) => updateConfig('smtp_port', parseInt(e.target.value, 10) || 587)}
               required
             />
           </div>
@@ -252,8 +296,8 @@ function renderProviderConfig(
             <Input
               id="webhook-url"
               type="url"
-              value={config.url || ''}
-              onChange={(e) => updateConfig('url', e.target.value)}
+              value={config.webhook_url || config.url || ''}
+              onChange={(e) => updateConfig('webhook_url', e.target.value)}
               placeholder="https://example.com/webhook"
               required
             />
@@ -275,15 +319,8 @@ function renderProviderConfig(
             <Label htmlFor="webhook-headers">Headers (JSON, optional)</Label>
             <textarea
               id="webhook-headers"
-              value={config.headers ? JSON.stringify(config.headers, null, 2) : ''}
-              onChange={(e) => {
-                try {
-                  const headers = e.target.value ? JSON.parse(e.target.value) : {};
-                  updateConfig('headers', headers);
-                } catch (err) {
-                  // Invalid JSON, ignore
-                }
-              }}
+              value={headersText}
+              onChange={(e) => setHeadersText(e.target.value)}
               placeholder='{"Authorization": "Bearer token"}'
               className="flex field-sizing-content min-h-16 w-full rounded-lg border border-input bg-transparent px-2.5 py-2 text-base transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm dark:bg-input/30 font-mono"
               rows={3}

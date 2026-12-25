@@ -2,8 +2,10 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,6 +19,10 @@ import (
 	"github.com/fuomag9/uptime-kabomba/internal/models"
 	"github.com/fuomag9/uptime-kabomba/internal/oauth"
 )
+
+const oauthStateCookieName = "oauth_state"
+
+var errOAuthSessionInvalid = errors.New("invalid or expired OAuth session")
 
 // HandleOAuthAuthorize initiates the OAuth authorization flow
 func HandleOAuthAuthorize(db *gorm.DB, cfg *config.Config, oauthClient *oauth.Client) http.HandlerFunc {
@@ -74,6 +80,17 @@ func HandleOAuthAuthorize(db *gorm.DB, cfg *config.Config, oauthClient *oauth.Cl
 			http.Error(w, "OAuth provider is temporarily unavailable. Please try again later.", http.StatusServiceUnavailable)
 			return
 		}
+		// Bind OAuth state to the initiating browser to prevent Login CSRF.
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthStateCookieName,
+			Value:    state,
+			Path:     "/",
+			Expires:  time.Now().Add(10 * time.Minute),
+			HttpOnly: true,
+			Secure:   cfg.Environment != "development",
+			SameSite: http.SameSiteLaxMode,
+		})
+
 		log.Println("OAuth: Redirecting to authorization URL")
 		http.Redirect(w, r, authURL, http.StatusFound)
 	}
@@ -97,15 +114,47 @@ func HandleOAuthCallback(db *gorm.DB, cfg *config.Config, oauthClient *oauth.Cli
 		code := r.URL.Query().Get("code")
 		state := r.URL.Query().Get("state")
 
+		// Always clear the state cookie immediately.
+		stateCookie, cookieErr := r.Cookie(oauthStateCookieName)
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthStateCookieName,
+			Value:    "",
+			Path:     "/",
+			Expires:  time.Unix(0, 0),
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   cfg.Environment != "development",
+			SameSite: http.SameSiteLaxMode,
+		})
+
 		if code == "" || state == "" {
 			log.Println("OAuth: Invalid callback - missing code or state")
 			http.Error(w, "Invalid OAuth callback", http.StatusBadRequest)
 			return
 		}
 
-		// Verify state and get code verifier
+		// Verify state matches the initiating browser's cookie (Login CSRF protection).
+		if cookieErr != nil || subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(state)) != 1 {
+			log.Println("OAuth: State cookie mismatch or missing")
+			http.Error(w, "Invalid or expired OAuth session", http.StatusBadRequest)
+			return
+		}
+
+		// Atomically consume the one-time OAuth session to prevent replay races.
 		var session models.OAuthSession
-		err := db.Where("state = ? AND expires_at > ?", state, time.Now()).First(&session).Error
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("state = ? AND expires_at > ?", state, time.Now()).First(&session).Error; err != nil {
+				return errOAuthSessionInvalid
+			}
+			res := tx.Where("id = ?", session.ID).Delete(&models.OAuthSession{})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return errOAuthSessionInvalid
+			}
+			return nil
+		})
 		if err != nil {
 			log.Println("OAuth: Invalid or expired state:", err)
 			http.Error(w, "Invalid or expired OAuth session", http.StatusBadRequest)
@@ -117,9 +166,6 @@ func HandleOAuthCallback(db *gorm.DB, cfg *config.Config, oauthClient *oauth.Cli
 		if session.RedirectURI != nil && *session.RedirectURI != "" {
 			redirectURL = *session.RedirectURI
 		}
-
-		// Delete session (one-time use)
-		db.Delete(&session)
 
 		// Exchange code for access token
 		ctx := r.Context()
@@ -156,6 +202,13 @@ func handleOAuthUser(w http.ResponseWriter, db *gorm.DB, cfg *config.Config, use
 	var existingOAuthUser models.User
 	err := db.Where("provider = ? AND subject = ?", provider, userInfo.Subject).First(&existingOAuthUser).Error
 	if err == nil {
+		if !existingOAuthUser.Active {
+			log.Printf("OAuth: Disabled user attempted login: %s", userInfo.Email)
+			return OAuthCallbackResponse{
+				Action:  "error",
+				Message: "Account disabled",
+			}
+		}
 		// User exists with OAuth, log them in
 		log.Printf("OAuth: Existing OAuth user logging in: %s", userInfo.Email)
 		if err := issueSession(w, db, cfg, existingOAuthUser.ID); err != nil {
@@ -173,47 +226,69 @@ func handleOAuthUser(w http.ResponseWriter, db *gorm.DB, cfg *config.Config, use
 	}
 
 	// Scenario 2: Check if email exists in system (potential account linking)
-	var existingEmailUser models.User
-	err = db.Where("email = ?", userInfo.Email).First(&existingEmailUser).Error
-	if err == nil {
-		// Email exists - require manual linking with password verification
-		log.Printf("OAuth: Email collision detected for %s - requiring account linking", userInfo.Email)
-
-		linkingToken := generateLinkingToken()
-
-		// Store linking token in database
-		oauthDataJSON, _ := json.Marshal(userInfo)
-		linking := models.OAuthLinkingToken{
-			Token:     linkingToken,
-			UserID:    existingEmailUser.ID,
-			Provider:  provider,
-			Subject:   userInfo.Subject,
-			Email:     userInfo.Email,
-			OAuthData: new(string(oauthDataJSON)),
-			ExpiresAt: time.Now().Add(5 * time.Minute),
-			CreatedAt: time.Now(),
-		}
-
-		if err := db.Create(&linking).Error; err != nil {
-			log.Println("OAuth: Failed to create linking token:", err)
-			return OAuthCallbackResponse{
-				Action:  "error",
-				Message: "Failed to create account linking token",
+	if userInfo.Email != "" {
+		var existingEmailUser models.User
+		err = db.Where("email = ?", userInfo.Email).First(&existingEmailUser).Error
+		if err == nil {
+			if !existingEmailUser.Active {
+				return OAuthCallbackResponse{
+					Action:  "error",
+					Message: "Account disabled",
+				}
 			}
-		}
+			// Email exists - require manual linking with password verification
+			log.Printf("OAuth: Email collision detected for %s - requiring account linking", userInfo.Email)
 
-		return OAuthCallbackResponse{
-			Action:       "link_required",
-			LinkingToken: &linkingToken,
-			Email:        &userInfo.Email,
-			Message:      "An account with this email already exists. Please verify your password to link accounts.",
+			linkingToken, err := generateLinkingToken()
+			if err != nil {
+				log.Println("OAuth: Failed to generate linking token:", err)
+				return OAuthCallbackResponse{
+					Action:  "error",
+					Message: "Failed to create account linking token",
+				}
+			}
+
+			// Store linking token in database
+			oauthDataJSON, _ := json.Marshal(userInfo)
+			linking := models.OAuthLinkingToken{
+				Token:     linkingToken,
+				UserID:    existingEmailUser.ID,
+				Provider:  provider,
+				Subject:   userInfo.Subject,
+				Email:     userInfo.Email,
+				OAuthData: new(string(oauthDataJSON)),
+				ExpiresAt: time.Now().Add(5 * time.Minute),
+				CreatedAt: time.Now(),
+			}
+
+			if err := db.Create(&linking).Error; err != nil {
+				log.Println("OAuth: Failed to create linking token:", err)
+				return OAuthCallbackResponse{
+					Action:  "error",
+					Message: "Failed to create account linking token",
+				}
+			}
+
+			return OAuthCallbackResponse{
+				Action:       "link_required",
+				LinkingToken: &linkingToken,
+				Email:        &userInfo.Email,
+				Message:      "An account with this email already exists. Please verify your password to link accounts.",
+			}
 		}
 	}
 
 	// Scenario 3: New user - create account
 	log.Printf("OAuth: Creating new user from OAuth: %s", userInfo.Email)
 
-	username := generateUsername(userInfo.Email, db)
+	username, err := generateUsername(userInfo.Email, db)
+	if err != nil {
+		log.Println("OAuth: Failed to generate unique username:", err)
+		return OAuthCallbackResponse{
+			Action:  "error",
+			Message: "Failed to create user account",
+		}
+	}
 	oauthDataJSON, _ := json.Marshal(userInfo)
 	newUser := models.User{
 		Username:  username,
@@ -263,9 +338,21 @@ func HandleOAuthLinkAccount(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 			return
 		}
 
-		// Find linking token
+		// Atomically consume the linking token (prevents concurrent replay)
 		var linking models.OAuthLinkingToken
-		err := db.Where("token = ? AND expires_at > ?", req.LinkingToken, time.Now()).First(&linking).Error
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("token = ? AND expires_at > ?", req.LinkingToken, time.Now()).First(&linking).Error; err != nil {
+				return err
+			}
+			res := tx.Where("id = ?", linking.ID).Delete(&models.OAuthLinkingToken{})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
 		if err != nil {
 			log.Println("OAuth: Invalid or expired linking token:", err)
 			http.Error(w, "Invalid or expired linking token", http.StatusBadRequest)
@@ -280,11 +367,18 @@ func HandleOAuthLinkAccount(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 			return
 		}
 
+		if !user.Active {
+			http.Error(w, "Account disabled", http.StatusUnauthorized)
+			return
+		}
+		if !user.HasPassword() {
+			http.Error(w, "Account does not support password verification", http.StatusBadRequest)
+			return
+		}
+
 		// Verify password
 		if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
 			log.Printf("OAuth: Password verification failed for user %d", user.ID)
-			// Delete linking token after failed attempt (security measure)
-			db.Delete(&linking)
 			http.Error(w, "Invalid password", http.StatusUnauthorized)
 			return
 		}
@@ -304,9 +398,6 @@ func HandleOAuthLinkAccount(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 			http.Error(w, "Failed to link account", http.StatusInternalServerError)
 			return
 		}
-
-		// Delete linking token (successful linking)
-		db.Delete(&linking)
 
 		if err := issueSession(w, db, cfg, user.ID); err != nil {
 			log.Println("OAuth: Failed to issue session after linking:", err)
@@ -343,14 +434,16 @@ func HandleGetOAuthConfig(cfg *config.Config) http.HandlerFunc {
 // Helper functions
 
 // generateLinkingToken generates a random token for account linking
-func generateLinkingToken() string {
+func generateLinkingToken() (string, error) {
 	b := make([]byte, 32)
-	rand.Read(b)
-	return base64.URLEncoding.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.URLEncoding.EncodeToString(b), nil
 }
 
 // generateUsername generates a unique username from email
-func generateUsername(email string, db *gorm.DB) string {
+func generateUsername(email string, db *gorm.DB) (string, error) {
 	// Extract base username from email
 	parts := strings.Split(email, "@")
 	baseUsername := parts[0]
@@ -358,22 +451,18 @@ func generateUsername(email string, db *gorm.DB) string {
 		baseUsername = "user"
 	}
 
-	// Check if username exists
 	username := baseUsername
-	counter := 1
-
-	for {
+	for counter := 1; counter <= 100; counter++ {
 		var existingUser models.User
 		err := db.Where("username = ?", username).First(&existingUser).Error
 		if err == gorm.ErrRecordNotFound {
-			// Username is available
-			break
+			return username, nil
 		}
-
-		// Username exists, try with counter
-		counter++
-		username = fmt.Sprintf("%s%d", baseUsername, counter)
+		if err != nil {
+			return "", err
+		}
+		username = fmt.Sprintf("%s%d", baseUsername, counter+1)
 	}
 
-	return username
+	return "", fmt.Errorf("failed to find available username after 100 attempts")
 }

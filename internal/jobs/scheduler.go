@@ -1,13 +1,13 @@
 package jobs
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
-	"gorm.io/gorm"
 	"github.com/robfig/cron/v3"
+	"gorm.io/gorm"
 
 	"github.com/fuomag9/uptime-kabomba/internal/models"
 )
@@ -71,9 +71,14 @@ func (s *Scheduler) Start() {
 	log.Println("Job scheduler started")
 }
 
-// Stop stops the scheduler
+// Stop stops the scheduler and waits for in-flight jobs to finish (bounded).
 func (s *Scheduler) Stop() {
-	s.cron.Stop()
+	ctx := s.cron.Stop()
+	select {
+	case <-ctx.Done():
+	case <-time.After(15 * time.Second):
+		log.Println("Timed out waiting for scheduled jobs to stop")
+	}
 	log.Println("Job scheduler stopped")
 }
 
@@ -115,14 +120,13 @@ func (s *Scheduler) cleanupOldHeartbeats() {
 		}
 
 		// Delete old heartbeats for these monitors
-		query := fmt.Sprintf(`
+		cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
+		result := s.db.Exec(`
 			DELETE FROM heartbeats
 			WHERE important = false
-			AND monitor_id IN (?)
-			AND time < NOW() - INTERVAL '%d days'
-		`, retentionDays)
-
-		result := s.db.Exec(query, monitorIDs)
+			AND monitor_id IN ?
+			AND time < ?
+		`, monitorIDs, cutoff)
 		if result.Error != nil {
 			log.Printf("Failed to cleanup heartbeats for user %d: %v", user.UserID, result.Error)
 			continue
@@ -182,13 +186,12 @@ func (s *Scheduler) cleanupOldStats() {
 		}
 
 		// Delete old hourly stats
-		hourlyQuery := fmt.Sprintf(`
+		hourlyCutoff := time.Now().UTC().AddDate(0, 0, -hourlyRetention)
+		result := s.db.Exec(`
 			DELETE FROM stat_hourly
-			WHERE monitor_id IN (?)
-			AND hour < NOW() - INTERVAL '%d days'
-		`, hourlyRetention)
-
-		result := s.db.Exec(hourlyQuery, monitorIDs)
+			WHERE monitor_id IN ?
+			AND timestamp < ?
+		`, monitorIDs, hourlyCutoff)
 		if result.Error != nil {
 			log.Printf("Failed to cleanup hourly stats for user %d: %v", user.UserID, result.Error)
 		} else if result.RowsAffected > 0 {
@@ -197,13 +200,12 @@ func (s *Scheduler) cleanupOldStats() {
 		}
 
 		// Delete old daily stats
-		dailyQuery := fmt.Sprintf(`
+		dailyCutoff := time.Now().UTC().AddDate(0, 0, -dailyRetention)
+		result = s.db.Exec(`
 			DELETE FROM stat_daily
-			WHERE monitor_id IN (?)
-			AND "date" < CURRENT_DATE - INTERVAL '%d days'
-		`, dailyRetention)
-
-		result = s.db.Exec(dailyQuery, monitorIDs)
+			WHERE monitor_id IN ?
+			AND timestamp < ?
+		`, monitorIDs, dailyCutoff)
 		if result.Error != nil {
 			log.Printf("Failed to cleanup daily stats for user %d: %v", user.UserID, result.Error)
 		} else if result.RowsAffected > 0 {
@@ -229,10 +231,10 @@ func (s *Scheduler) cleanupOldSnapshots() {
 	}
 
 	var oldSnapshots []snapshotRecord
-	query := fmt.Sprintf("is_baseline = false AND created_at < NOW() - INTERVAL '%d days'", retentionDays)
+	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
 	err := s.db.Table("page_change_snapshots").
 		Select("id, monitor_id, screenshot_path, diff_path").
-		Where(query).
+		Where("is_baseline = false AND created_at < ?", cutoff).
 		Scan(&oldSnapshots).Error
 
 	if err != nil {

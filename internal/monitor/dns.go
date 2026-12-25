@@ -63,11 +63,18 @@ func (d *DNSMonitor) Check(ctx context.Context, monitor *Monitor) (*Heartbeat, e
 			}
 			// Use custom DNS server if specified, otherwise use default
 			if dnsServer != "" {
-				targetServer := dnsServer
-				if !strings.Contains(targetServer, ":") {
-					targetServer = targetServer + ":53"
+				host, port, err := net.SplitHostPort(dnsServer)
+				if err != nil {
+					host = strings.Trim(dnsServer, "[]")
+					port = "53"
 				}
-				return d.DialContext(ctx, network, targetServer)
+				cfg := GetConfig()
+				ssrfProtection := netsec.NewSSRFProtection(cfg.AllowPrivateIPs, cfg.AllowMetadataEndpoints)
+				ip, err := ssrfProtection.ResolveHostContext(ctx, host, network)
+				if err != nil {
+					return nil, fmt.Errorf("dns_server validation failed: %w", err)
+				}
+				return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			}
 			return d.DialContext(ctx, network, address)
 		},

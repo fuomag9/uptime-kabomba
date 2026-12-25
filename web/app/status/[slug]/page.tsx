@@ -3,7 +3,6 @@
 import { useState, useEffect } from 'react';
 import { useParams } from 'next/navigation';
 import { apiClient, MonitorWithStatus, PublicStatusPage, Heartbeat } from '@/lib/api';
-import { ThemeToggle } from '@/components/ThemeToggle';
 import HeartbeatChart from '@/components/monitors/HeartbeatChart';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -25,6 +24,7 @@ export default function PublicStatusPageComponent() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [password, setPassword] = useState('');
+  const [unlockedPassword, setUnlockedPassword] = useState<string | undefined>(undefined);
   const [showPasswordPrompt, setShowPasswordPrompt] = useState(false);
   const [selectedMonitor, setSelectedMonitor] = useState<MonitorWithStatus | null>(null);
   const [chartHeartbeats, setChartHeartbeats] = useState<Record<number, Heartbeat[]>>({});
@@ -40,12 +40,17 @@ export default function PublicStatusPageComponent() {
       setError(null);
       const statusPage = await apiClient.getPublicStatusPage(slug, pwd);
       setData(statusPage);
+      setUnlockedPassword(pwd);
       setShowPasswordPrompt(false);
     } catch (err: any) {
       console.error('Failed to load status page:', err);
       if (err.status === 401) {
         setShowPasswordPrompt(true);
-        setError('This status page is password protected');
+        if (pwd !== undefined) {
+          setError('Incorrect password. Please try again.');
+        } else {
+          setError('This status page is password protected');
+        }
       } else {
         setError(err.message || 'Failed to load status page');
       }
@@ -118,7 +123,7 @@ export default function PublicStatusPageComponent() {
     setSelectedMonitor(monitor);
     if (!chartHeartbeats[monitor.id]) {
       setLoadingChart(true);
-      apiClient.getPublicStatusPageHeartbeats(slug, monitor.id, { period: '1h' })
+      apiClient.getPublicStatusPageHeartbeats(slug, monitor.id, { period: '1h' }, unlockedPassword)
         .then((heartbeats) => {
           setChartHeartbeats((prev) => ({ ...prev, [monitor.id]: heartbeats }));
         })
@@ -193,10 +198,6 @@ export default function PublicStatusPageComponent() {
       {data?.page.custom_css && (
         <style dangerouslySetInnerHTML={{ __html: customCssContent }} />
       )}
-
-      <div className="absolute top-4 right-4 z-10">
-        <ThemeToggle />
-      </div>
 
       <div className="max-w-4xl mx-auto px-4 py-8">
         <div className="text-center mb-12">

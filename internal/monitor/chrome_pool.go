@@ -52,7 +52,7 @@ func NewChromePool(chromePath string, maxConcurrent int) (*ChromePool, error) {
 
 	// Verify Chrome works by creating and immediately closing a test context
 	testCtx, testCancel := chromedp.NewContext(allocCtx)
-	if err := chromedp.Run(testCtx); err != nil {
+	if _, err := chromedp.Run(testCtx, chromedp.Evaluate[chromedp.Void]("1")); err != nil {
 		testCancel()
 		allocCancel()
 		return nil, fmt.Errorf("failed to start Chrome: %w", err)
@@ -91,13 +91,22 @@ func (p *ChromePool) AcquireContext(ctx context.Context) (context.Context, conte
 
 	tabCtx, tabCancel := chromedp.NewContext(p.allocCtx)
 
-	// Apply the caller's deadline/timeout to the tab context
+	// Propagate early caller cancellation (e.g. monitor stopped/deleted) and
+	// apply the caller's deadline/timeout to the tab context.
+	stopCancel := context.AfterFunc(ctx, tabCancel)
 	if deadline, ok := ctx.Deadline(); ok {
 		var timeoutCancel context.CancelFunc
 		tabCtx, timeoutCancel = context.WithDeadline(tabCtx, deadline)
 		origCancel := tabCancel
 		tabCancel = func() {
+			stopCancel()
 			timeoutCancel()
+			origCancel()
+		}
+	} else {
+		origCancel := tabCancel
+		tabCancel = func() {
+			stopCancel()
 			origCancel()
 		}
 	}

@@ -21,8 +21,8 @@ func NewDispatcher(db *gorm.DB) *Dispatcher {
 }
 
 // NotifyMonitorDown sends notifications when a monitor goes down
-func (d *Dispatcher) NotifyMonitorDown(ctx context.Context, monitorID int, monitorName, monitorURL string, ping int, message string) error {
-	return d.sendMonitorNotifications(ctx, monitorID, &Message{
+func (d *Dispatcher) NotifyMonitorDown(ctx context.Context, userID, monitorID int, monitorName, monitorURL string, ping int, message string) error {
+	return d.sendMonitorNotifications(ctx, userID, monitorID, &Message{
 		Title:       "Monitor is DOWN",
 		Body:        message,
 		MonitorName: monitorName,
@@ -35,8 +35,8 @@ func (d *Dispatcher) NotifyMonitorDown(ctx context.Context, monitorID int, monit
 }
 
 // NotifyMonitorUp sends notifications when a monitor comes back up
-func (d *Dispatcher) NotifyMonitorUp(ctx context.Context, monitorID int, monitorName, monitorURL string, ping int, message string) error {
-	return d.sendMonitorNotifications(ctx, monitorID, &Message{
+func (d *Dispatcher) NotifyMonitorUp(ctx context.Context, userID, monitorID int, monitorName, monitorURL string, ping int, message string) error {
+	return d.sendMonitorNotifications(ctx, userID, monitorID, &Message{
 		Title:       "Monitor is UP",
 		Body:        message,
 		MonitorName: monitorName,
@@ -49,7 +49,7 @@ func (d *Dispatcher) NotifyMonitorUp(ctx context.Context, monitorID int, monitor
 }
 
 // sendMonitorNotifications sends notifications to all configured providers for a monitor
-func (d *Dispatcher) sendMonitorNotifications(ctx context.Context, monitorID int, msg *Message) error {
+func (d *Dispatcher) sendMonitorNotifications(ctx context.Context, userID, monitorID int, msg *Message) error {
 	// Get all notifications linked to this monitor
 	notifications, err := d.getMonitorNotifications(monitorID)
 	if err != nil {
@@ -63,10 +63,10 @@ func (d *Dispatcher) sendMonitorNotifications(ctx context.Context, monitorID int
 			return fmt.Errorf("failed to check monitor notification config: %w", err)
 		}
 
-		// If monitor has never been explicitly configured, use defaults
-		// If it has been configured but all are disabled/inactive, send no notifications
+		// If monitor has never been explicitly configured, use the owning user's defaults.
+		// If it has been configured but all are disabled/inactive, send no notifications.
 		if !configured {
-			notifications, err = d.getDefaultNotifications()
+			notifications, err = d.getDefaultNotifications(userID)
 			if err != nil {
 				return fmt.Errorf("failed to get default notifications: %w", err)
 			}
@@ -129,12 +129,14 @@ func (d *Dispatcher) monitorHasExplicitNotificationConfig(monitorID int) (bool, 
 	return configured, nil
 }
 
-// getMonitorNotifications gets all notifications linked to a monitor
+// getMonitorNotifications gets all notifications linked to a monitor,
+// enforcing that the notification and monitor belong to the same user.
 func (d *Dispatcher) getMonitorNotifications(monitorID int) ([]*Notification, error) {
 	query := `
 		SELECT n.id, n.user_id, n.name, n.type, n.config, n.is_default, n.active, n.created_at, n.updated_at
 		FROM notifications n
 		INNER JOIN monitor_notifications mn ON n.id = mn.notification_id
+		INNER JOIN monitors m ON m.id = mn.monitor_id AND m.user_id = n.user_id
 		WHERE mn.monitor_id = ? AND n.active = true
 	`
 
@@ -188,12 +190,12 @@ func (d *Dispatcher) getMonitorNotifications(monitorID int) ([]*Notification, er
 	return notifications, nil
 }
 
-// getDefaultNotifications gets all default notifications for a user
-func (d *Dispatcher) getDefaultNotifications() ([]*Notification, error) {
+// getDefaultNotifications gets all default notifications for a specific user
+func (d *Dispatcher) getDefaultNotifications(userID int) ([]*Notification, error) {
 	query := `
 		SELECT id, user_id, name, type, config, is_default, active, created_at, updated_at
 		FROM notifications
-		WHERE is_default = true AND active = true
+		WHERE user_id = ? AND is_default = true AND active = true
 	`
 
 	// Use a temporary struct to avoid GORM's issues with map fields
@@ -210,7 +212,7 @@ func (d *Dispatcher) getDefaultNotifications() ([]*Notification, error) {
 	}
 
 	var rows []NotificationRow
-	err := d.db.Raw(query).Scan(&rows).Error
+	err := d.db.Raw(query, userID).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}

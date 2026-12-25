@@ -83,9 +83,8 @@ func (w *WebhookProvider) Send(ctx context.Context, notification *Notification, 
 	}
 
 	// Send request
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -105,6 +104,9 @@ func (w *WebhookProvider) Validate(config map[string]interface{}) error {
 	url, ok := config["webhook_url"].(string)
 	if !ok || url == "" {
 		return fmt.Errorf("webhook_url is required")
+	}
+	if err := validateOutboundURL(url); err != nil {
+		return err
 	}
 
 	return nil

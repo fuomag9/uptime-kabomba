@@ -17,26 +17,31 @@ import (
 func HandleGetMonitorUptime(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		monitorID := chi.URLParam(r, "id")
+		id, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership
 		var count int64
-		db.Model(&models.Monitor{}).
-			Where("id = ? AND user_id = ?", monitorID, user.ID).
-			Count(&count)
+		if err := db.Model(&models.Monitor{}).
+			Where("id = ? AND user_id = ?", id, user.ID).
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify monitor", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Monitor not found", http.StatusNotFound)
 			return
 		}
 
-		id, _ := strconv.Atoi(monitorID)
 		calculator := uptime.NewCalculator(db)
 
 		// Get period from query param (default to 24h)
 		period := r.URL.Query().Get("period")
 
 		var stats *uptime.UptimeStats
-		var err error
 
 		switch period {
 		case "7d":
@@ -63,19 +68,25 @@ func HandleGetMonitorUptime(db *gorm.DB) http.HandlerFunc {
 func HandleGetMonitorUptimeHistory(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		monitorID := chi.URLParam(r, "id")
+		id, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership
 		var count int64
-		db.Model(&models.Monitor{}).
-			Where("id = ? AND user_id = ?", monitorID, user.ID).
-			Count(&count)
+		if err := db.Model(&models.Monitor{}).
+			Where("id = ? AND user_id = ?", id, user.ID).
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify monitor", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Monitor not found", http.StatusNotFound)
 			return
 		}
 
-		id, _ := strconv.Atoi(monitorID)
 		calculator := uptime.NewCalculator(db)
 
 		// Get days from query param (default to 30)
@@ -102,19 +113,25 @@ func HandleGetMonitorUptimeHistory(db *gorm.DB) http.HandlerFunc {
 func HandleGetMonitorHourlyUptime(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		monitorID := chi.URLParam(r, "id")
+		id, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership
 		var count int64
-		db.Model(&models.Monitor{}).
-			Where("id = ? AND user_id = ?", monitorID, user.ID).
-			Count(&count)
+		if err := db.Model(&models.Monitor{}).
+			Where("id = ? AND user_id = ?", id, user.ID).
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify monitor", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Monitor not found", http.StatusNotFound)
 			return
 		}
 
-		id, _ := strconv.Atoi(monitorID)
 		calculator := uptime.NewCalculator(db)
 
 		history, err := calculator.GetHourlyUptimeHistory(id)
@@ -128,7 +145,7 @@ func HandleGetMonitorHourlyUptime(db *gorm.DB) http.HandlerFunc {
 	}
 }
 
-// HandleGetAllMonitorsUptime returns uptime for all monitors
+// HandleGetAllMonitorsUptime returns uptime for all active monitors owned by the current user
 func HandleGetAllMonitorsUptime(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
@@ -150,28 +167,10 @@ func HandleGetAllMonitorsUptime(db *gorm.DB) http.HandlerFunc {
 			duration = 24 * time.Hour
 		}
 
-		allStats, err := calculator.GetUptimeForAllMonitors(duration)
+		userStats, err := calculator.GetUptimeForUserMonitors(user.ID, duration)
 		if err != nil {
 			http.Error(w, "Failed to calculate uptime", http.StatusInternalServerError)
 			return
-		}
-
-		// Filter by user's monitors
-		var monitorIDs []int
-		var monitors []models.Monitor
-		db.Where("user_id = ? AND active = ?", user.ID, true).
-			Select("id").
-			Find(&monitors)
-
-		for _, m := range monitors {
-			monitorIDs = append(monitorIDs, m.ID)
-		}
-
-		userStats := make(map[int]*uptime.UptimeStats)
-		for _, id := range monitorIDs {
-			if stats, ok := allStats[id]; ok {
-				userStats[id] = stats
-			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")

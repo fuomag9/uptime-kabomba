@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -53,9 +54,9 @@ func (n *NtfyProvider) Send(ctx context.Context, notification *Notification, mes
 	messageText := FormatMessage(message)
 
 	// Send to Ntfy server
-	url := fmt.Sprintf("%s/%s", serverURL, topic)
+	reqURL := fmt.Sprintf("%s/%s", strings.TrimRight(serverURL, "/"), url.PathEscape(topic))
 
-	req, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(messageText))
+	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, strings.NewReader(messageText))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -75,7 +76,8 @@ func (n *NtfyProvider) Send(ctx context.Context, notification *Notification, mes
 		req.Header.Set("Actions", fmt.Sprintf("view, View Monitor, %s", message.MonitorURL))
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send Ntfy notification: %w", err)
@@ -93,6 +95,11 @@ func (n *NtfyProvider) Validate(config map[string]interface{}) error {
 	topic, ok := config["topic"].(string)
 	if !ok || topic == "" {
 		return fmt.Errorf("topic is required")
+	}
+	if serverURL, ok := config["server_url"].(string); ok && serverURL != "" {
+		if err := validateOutboundURL(serverURL); err != nil {
+			return err
+		}
 	}
 
 	return nil

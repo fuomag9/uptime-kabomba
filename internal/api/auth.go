@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +15,11 @@ import (
 
 	"github.com/fuomag9/uptime-kabomba/internal/config"
 	"github.com/fuomag9/uptime-kabomba/internal/models"
+)
+
+var (
+	errRefreshInvalid = errors.New("invalid or expired refresh token")
+	errSetupComplete  = errors.New("setup already completed")
 )
 
 type contextKey string
@@ -71,10 +78,23 @@ func HandleLogin(db *gorm.DB, cfg *config.Config, loginAttempts *LoginAttemptTra
 			return
 		}
 
-		// Check if user has a password (OAuth-only users don't)
+		// Check if user has a password (OAuth-only users don't) — return
+		// uniform error message and record failure to avoid account enumeration.
 		if !user.HasPassword() {
 			log.Println("Login: User has no password (OAuth-only account)")
-			http.Error(w, "This account uses OAuth authentication. Please sign in with OAuth.", http.StatusUnauthorized)
+			if attemptKey != "" {
+				loginAttempts.RecordFailure(attemptKey)
+			}
+			loginAttempts.RecordFailure("uid:" + strconv.Itoa(user.ID))
+			http.Error(w, "Invalid credentials", http.StatusUnauthorized)
+			return
+		}
+
+		// Secondary per-user-ID lockout prevents doubling attempts via username vs email.
+		userAttemptKey := "uid:" + strconv.Itoa(user.ID)
+		if loginAttempts.IsLocked(userAttemptKey) {
+			log.Println("Login: Account temporarily locked due to repeated failures")
+			http.Error(w, "Too many failed login attempts. Please try again later.", http.StatusTooManyRequests)
 			return
 		}
 
@@ -84,7 +104,15 @@ func HandleLogin(db *gorm.DB, cfg *config.Config, loginAttempts *LoginAttemptTra
 			if attemptKey != "" {
 				loginAttempts.RecordFailure(attemptKey)
 			}
+			loginAttempts.RecordFailure(userAttemptKey)
 			http.Error(w, "Invalid credentials", http.StatusUnauthorized)
+			return
+		}
+
+		// Reject disabled accounts before issuing a session.
+		if !user.Active {
+			log.Println("Login: Disabled account attempted login")
+			http.Error(w, "Account disabled", http.StatusUnauthorized)
 			return
 		}
 
@@ -92,6 +120,7 @@ func HandleLogin(db *gorm.DB, cfg *config.Config, loginAttempts *LoginAttemptTra
 		if attemptKey != "" {
 			loginAttempts.RecordSuccess(attemptKey)
 		}
+		loginAttempts.RecordSuccess(userAttemptKey)
 
 		if err := issueSession(w, db, cfg, user.ID); err != nil {
 			log.Println("Login: Failed to issue session:", err)
@@ -146,27 +175,50 @@ func HandleRefreshToken(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 			return
 		}
 
-		var stored models.RefreshToken
-		if err := db.Where("token_hash = ?", hashRefreshToken(cookie.Value)).First(&stored).Error; err != nil {
-			http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
-			return
-		}
+		tokenHash := hashRefreshToken(cookie.Value)
+		var userID int
+		err = db.Transaction(func(tx *gorm.DB) error {
+			var stored models.RefreshToken
+			if err := tx.Where("token_hash = ?", tokenHash).First(&stored).Error; err != nil {
+				return errRefreshInvalid
+			}
 
-		if stored.RevokedAt != nil || time.Now().After(stored.ExpiresAt) {
+			// Reuse detection: presenting an already-revoked refresh token
+			// invalidates every active refresh token for that user.
+			if stored.RevokedAt != nil {
+				revokeAllRefreshTokensForUser(tx, stored.UserID)
+				return errRefreshInvalid
+			}
+			if time.Now().After(stored.ExpiresAt) {
+				return errRefreshInvalid
+			}
+
+			var user models.User
+			if err := tx.Where("id = ? AND active = ?", stored.UserID, true).First(&user).Error; err != nil {
+				return errRefreshInvalid
+			}
+
+			// Atomically rotate: only one concurrent request can claim this token.
+			res := tx.Model(&models.RefreshToken{}).
+				Where("id = ? AND revoked_at IS NULL AND expires_at > ?", stored.ID, time.Now()).
+				Update("revoked_at", time.Now())
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				revokeAllRefreshTokensForUser(tx, stored.UserID)
+				return errRefreshInvalid
+			}
+
+			userID = user.ID
+			return nil
+		})
+		if err != nil {
 			http.Error(w, "Refresh token expired or revoked", http.StatusUnauthorized)
 			return
 		}
 
-		var user models.User
-		if err := db.Where("id = ? AND active = ?", stored.UserID, true).First(&user).Error; err != nil {
-			http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
-			return
-		}
-
-		// Rotate: revoke the token just used before issuing its replacement.
-		revokeRefreshToken(db, cookie.Value)
-
-		if err := issueSession(w, db, cfg, user.ID); err != nil {
+		if err := issueSession(w, db, cfg, userID); err != nil {
 			log.Println("Refresh: Failed to issue session:", err)
 			http.Error(w, "Failed to refresh session", http.StatusInternalServerError)
 			return
@@ -180,24 +232,23 @@ func HandleRefreshToken(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 // HandleSetup handles initial setup
 func HandleSetup(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var count int64
-		if err := db.Model(&models.User{}).Count(&count).Error; err != nil {
-			log.Println("Error checking user count:", err.Error())
-			http.Error(w, "Database error", http.StatusInternalServerError)
-			return
-		}
-		if count > 0 {
-			http.Error(w, "Setup already completed", http.StatusForbidden)
-			return
-		}
-
 		var req LoginRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request", http.StatusBadRequest)
 			return
 		}
 
-		// Hash password
+		req.Username = strings.TrimSpace(req.Username)
+		if req.Username == "" {
+			http.Error(w, "Username is required", http.StatusBadRequest)
+			return
+		}
+		if len(req.Password) < 8 || len(req.Password) > 72 {
+			http.Error(w, "Password must be between 8 and 72 characters", http.StatusBadRequest)
+			return
+		}
+
+		// Hash password outside the DB transaction/lock.
 		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if err != nil {
 			log.Println("Error hashing password:", err.Error())
@@ -205,7 +256,8 @@ func HandleSetup(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 			return
 		}
 
-		// Create user with local provider
+		// Create user atomically guarded by a transaction-scoped advisory lock
+		// so concurrent setup requests cannot create multiple accounts.
 		newUser := models.User{
 			Username:  req.Username,
 			Password:  string(hashedPassword),
@@ -214,7 +266,23 @@ func HandleSetup(db *gorm.DB, cfg *config.Config) http.HandlerFunc {
 			CreatedAt: time.Now(),
 		}
 
-		err = db.Create(&newUser).Error
+		err = db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(75432109)").Error; err != nil {
+				return err
+			}
+			var count int64
+			if err := tx.Model(&models.User{}).Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return errSetupComplete
+			}
+			return tx.Create(&newUser).Error
+		})
+		if errors.Is(err, errSetupComplete) {
+			http.Error(w, "Setup already completed", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			log.Println("Error creating user:", err.Error())
 			http.Error(w, "Failed to create user", http.StatusInternalServerError)
@@ -285,14 +353,30 @@ func AuthMiddleware(jwtSecret string, db *gorm.DB) func(http.Handler) http.Handl
 				return
 			}
 
-			// Reject tokens that were explicitly revoked (e.g. by logout)
-			// before their natural expiry - see revokeAccessToken.
-			if jti, ok := claims["jti"].(string); ok && isAccessTokenRevoked(db, jti) {
+			// Reject tokens without a jti or revoked before their natural expiry.
+			// Fail closed on DB errors so revocation cannot be bypassed.
+			jti, ok := claims["jti"].(string)
+			if !ok || jti == "" {
+				http.Error(w, "Invalid token", http.StatusUnauthorized)
+				return
+			}
+			revoked, err := isAccessTokenRevoked(db, jti)
+			if err != nil {
+				log.Println("AuthMiddleware: Revocation check failed:", err.Error())
+				http.Error(w, "Internal server error", http.StatusInternalServerError)
+				return
+			}
+			if revoked {
 				http.Error(w, "Token revoked", http.StatusUnauthorized)
 				return
 			}
 
-			userID := int(claims["user_id"].(float64))
+			userIDFloat, ok := claims["user_id"].(float64)
+			if !ok || userIDFloat <= 0 {
+				http.Error(w, "Invalid token", http.StatusUnauthorized)
+				return
+			}
+			userID := int(userIDFloat)
 
 			// Load user from database
 			var user models.User

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -43,22 +44,26 @@ var allowedAtRules = map[string]bool{
 
 // sanitizeCustomCSS tokenizes the provided CSS (rather than pattern-matching
 // on the raw string) and drops constructs that can turn a public status
-// page's custom CSS into an exfiltration or tracking vector: @import and any
-// other non-allowlisted at-rule, url()/url-prefix()/domain() (loads external
-// resources, beaconing the visitor's IP/UA to an attacker-chosen host), and
-// legacy script-execution vectors (expression(), -moz-binding, behavior).
-// Tokenizing - rather than a regex over the raw string - means the filter
-// follows CSS grammar instead of literal text, so comment-splitting tricks
-// like "@im/**/port" can't reassemble into something the checks below would
-// have allowed through individually. Any token that still carries a
-// backslash escape is dropped outright rather than decoded, since legitimate
-// status-page styling never needs escaped identifiers and escapes are the
-// classic way to smuggle a keyword like "url(" past a naive filter.
+// page's custom CSS into an exfiltration or tracking vector. Comments and
+// backslash-containing tokens are replaced with a single space (never empty
+// string) so adjacent tokens cannot glue back into "@import" or "url(".
+// Passes repeat up to 3 times to reach a fixed point.
 func sanitizeCustomCSS(css string) string {
 	if css == "" {
 		return ""
 	}
+	result := css
+	for i := 0; i < 3; i++ {
+		next := sanitizeCustomCSSPass(result)
+		if next == result {
+			break
+		}
+		result = next
+	}
+	return result
+}
 
+func sanitizeCustomCSSPass(css string) string {
 	s := cssscanner.New(css)
 	var out strings.Builder
 	skipStatement := false
@@ -70,6 +75,7 @@ func sanitizeCustomCSS(css string) string {
 		}
 
 		if strings.Contains(tok.Value, `\`) {
+			out.WriteByte(' ')
 			continue
 		}
 
@@ -84,36 +90,42 @@ func sanitizeCustomCSS(css string) string {
 
 		switch tok.Type {
 		case cssscanner.TokenComment, cssscanner.TokenCDO, cssscanner.TokenCDC:
+			out.WriteByte(' ')
 			continue
 		case cssscanner.TokenAtKeyword:
 			if !allowedAtRules[lower] {
 				skipStatement = true
+				out.WriteByte(' ')
 				continue
 			}
 		case cssscanner.TokenURI:
 			// The whole url(...) - including its contents - is a single
 			// token here; drop it entirely.
+			out.WriteByte(' ')
 			continue
 		case cssscanner.TokenFunction:
 			name := strings.TrimSuffix(lower, "(")
-			if name == "url" || name == "url-prefix" || name == "domain" || name == "expression" {
+			if name == "url" || name == "url-prefix" || name == "domain" || name == "expression" ||
+				name == "image-set" || name == "-webkit-image-set" || name == "cross-fade" || name == "src" {
 				depth := 1
 				for depth > 0 {
 					t := s.Next()
 					if t.Type == cssscanner.TokenEOF || t.Type == cssscanner.TokenError {
 						break
 					}
-					if t.Type == cssscanner.TokenChar && t.Value == "(" {
+					if t.Type == cssscanner.TokenFunction || (t.Type == cssscanner.TokenChar && t.Value == "(") {
 						depth++
 					} else if t.Type == cssscanner.TokenChar && t.Value == ")" {
 						depth--
 					}
 				}
+				out.WriteByte(' ')
 				continue
 			}
 		case cssscanner.TokenIdent, cssscanner.TokenString:
 			if strings.Contains(lower, "javascript:") || strings.Contains(lower, "expression") ||
 				strings.Contains(lower, "-moz-binding") || strings.Contains(lower, "behavior") {
+				out.WriteByte(' ')
 				continue
 			}
 		}
@@ -126,6 +138,21 @@ func sanitizeCustomCSS(css string) string {
 	result = strings.ReplaceAll(result, "<", "")
 	result = strings.ReplaceAll(result, ">", "")
 	return result
+}
+
+func deduplicateIntIDs(ids []int) []int {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // verifyMonitorOwnership returns an error unless every ID in monitorIDs
@@ -170,7 +197,7 @@ func hasValidStatusPagePassword(r *http.Request, page *models.StatusPage) bool {
 	if strings.HasPrefix(page.Password, "$2") {
 		return bcrypt.CompareHashAndPassword([]byte(page.Password), []byte(provided)) == nil
 	}
-	return page.Password == provided
+	return subtle.ConstantTimeCompare([]byte(page.Password), []byte(provided)) == 1
 }
 
 // HandleGetStatusPages returns all status pages for the current user
@@ -197,10 +224,14 @@ func HandleGetStatusPages(db *gorm.DB) http.HandlerFunc {
 func HandleGetStatusPage(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		pageID := chi.URLParam(r, "id")
+		pageID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid status page ID", http.StatusBadRequest)
+			return
+		}
 
 		var page models.StatusPage
-		err := db.Where("id = ? AND user_id = ?", pageID, user.ID).
+		err = db.Where("id = ? AND user_id = ?", pageID, user.ID).
 			First(&page).Error
 
 		if err != nil {
@@ -251,21 +282,33 @@ func HandleCreateStatusPage(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
+		req.Slug = strings.TrimSpace(req.Slug)
+		req.Title = strings.TrimSpace(req.Title)
+		if req.Slug == "" || req.Title == "" {
+			http.Error(w, "Slug and title are required", http.StatusBadRequest)
+			return
+		}
+
 		// Validate slug is unique
 		var count int64
-		db.Model(&models.StatusPage{}).
+		if err := db.Model(&models.StatusPage{}).
 			Where("slug = ?", req.Slug).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to validate slug", http.StatusInternalServerError)
+			return
+		}
 		if count > 0 {
 			http.Error(w, "Slug already exists", http.StatusConflict)
 			return
 		}
 
+		monitorIDs := deduplicateIntIDs(req.MonitorIDs)
+
 		// Every monitor_id must belong to the caller - otherwise an
 		// authenticated user could attach (and later, via the unauthenticated
 		// public read endpoints, leak) another tenant's monitor data by
 		// guessing/enumerating monitor IDs.
-		if err := verifyMonitorOwnership(db, req.MonitorIDs, user.ID); err != nil {
+		if err := verifyMonitorOwnership(db, monitorIDs, user.ID); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -300,17 +343,14 @@ func HandleCreateStatusPage(db *gorm.DB) http.HandlerFunc {
 				return err
 			}
 
-			// Add monitors to status page
-			if len(req.MonitorIDs) > 0 {
-				for _, monitorID := range req.MonitorIDs {
-					spm := models.StatusPageMonitor{
-						StatusPageID: page.ID,
-						MonitorID:    monitorID,
-					}
-					if err := tx.Create(&spm).Error; err != nil {
-						// Log error but continue
-						continue
-					}
+			// Add deduplicated monitors to status page (fail transaction on error)
+			for _, monitorID := range monitorIDs {
+				spm := models.StatusPageMonitor{
+					StatusPageID: page.ID,
+					MonitorID:    monitorID,
+				}
+				if err := tx.Create(&spm).Error; err != nil {
+					return err
 				}
 			}
 
@@ -332,7 +372,11 @@ func HandleCreateStatusPage(db *gorm.DB) http.HandlerFunc {
 func HandleUpdateStatusPage(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		pageID := chi.URLParam(r, "id")
+		pageID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid status page ID", http.StatusBadRequest)
+			return
+		}
 
 		var req struct {
 			Slug          string `json:"slug"`
@@ -351,33 +395,48 @@ func HandleUpdateStatusPage(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
+		req.Slug = strings.TrimSpace(req.Slug)
+		req.Title = strings.TrimSpace(req.Title)
+		if req.Slug == "" || req.Title == "" {
+			http.Error(w, "Slug and title are required", http.StatusBadRequest)
+			return
+		}
+
 		// Verify ownership
 		var count int64
-		db.Model(&models.StatusPage{}).
+		if err := db.Model(&models.StatusPage{}).
 			Where("id = ? AND user_id = ?", pageID, user.ID).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify status page", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Status page not found", http.StatusNotFound)
 			return
 		}
 
 		// Check slug uniqueness (excluding current page)
-		db.Model(&models.StatusPage{}).
+		if err := db.Model(&models.StatusPage{}).
 			Where("slug = ? AND id != ?", req.Slug, pageID).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to validate slug", http.StatusInternalServerError)
+			return
+		}
 		if count > 0 {
 			http.Error(w, "Slug already exists", http.StatusConflict)
 			return
 		}
 
+		monitorIDs := deduplicateIntIDs(req.MonitorIDs)
+
 		// Every monitor_id must belong to the caller (see HandleCreateStatusPage).
-		if err := verifyMonitorOwnership(db, req.MonitorIDs, user.ID); err != nil {
+		if err := verifyMonitorOwnership(db, monitorIDs, user.ID); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
 		// Update status page using transaction
-		err := db.Transaction(func(tx *gorm.DB) error {
+		err = db.Transaction(func(tx *gorm.DB) error {
 			updates := map[string]interface{}{
 				"slug":            req.Slug,
 				"title":           req.Title,
@@ -410,17 +469,14 @@ func HandleUpdateStatusPage(db *gorm.DB) http.HandlerFunc {
 				return err
 			}
 
-			// Add new monitors
-			if len(req.MonitorIDs) > 0 {
-				pageIDInt, _ := strconv.Atoi(pageID)
-				for _, monitorID := range req.MonitorIDs {
-					spm := models.StatusPageMonitor{
-						StatusPageID: pageIDInt,
-						MonitorID:    monitorID,
-					}
-					if err := tx.Create(&spm).Error; err != nil {
-						return err
-					}
+			// Add new deduplicated monitors
+			for _, monitorID := range monitorIDs {
+				spm := models.StatusPageMonitor{
+					StatusPageID: pageID,
+					MonitorID:    monitorID,
+				}
+				if err := tx.Create(&spm).Error; err != nil {
+					return err
 				}
 			}
 
@@ -445,7 +501,11 @@ func HandleUpdateStatusPage(db *gorm.DB) http.HandlerFunc {
 func HandleDeleteStatusPage(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		pageID := chi.URLParam(r, "id")
+		pageID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid status page ID", http.StatusBadRequest)
+			return
+		}
 
 		// Delete from database
 		result := db.Where("id = ? AND user_id = ?", pageID, user.ID).
@@ -492,13 +552,19 @@ func HandleGetPublicStatusPage(db *gorm.DB) http.HandlerFunc {
 		// written before this sanitizer existed is cleaned up retroactively.
 		page.CustomCSS = sanitizeCustomCSS(page.CustomCSS)
 
-		// Get monitors with their latest heartbeat
+		// Get monitors with their latest heartbeat using a safe public DTO so
+		// internal URLs, auth headers, credentials, docker_host, and config
+		// secrets are never exposed on unauthenticated public status pages.
 		type StatusHistoryBucket struct {
 			Start  time.Time `json:"start"`
 			Status int       `json:"status"`
 		}
-		type MonitorWithStatus struct {
-			models.Monitor
+		type PublicStatusMonitor struct {
+			ID            int                   `json:"id"`
+			Name          string                `json:"name"`
+			Type          string                `json:"type"`
+			Interval      int                   `json:"interval"`
+			Active        bool                  `json:"active"`
 			LastHeartbeat *models.Heartbeat     `json:"last_heartbeat"`
 			History       []StatusHistoryBucket `json:"history"`
 		}
@@ -513,31 +579,38 @@ func HandleGetPublicStatusPage(db *gorm.DB) http.HandlerFunc {
 			Order("monitors.name ASC").
 			Find(&monitors)
 
-		monitorsWithStatus := make([]MonitorWithStatus, len(monitors))
+		monitorsWithStatus := make([]PublicStatusMonitor, len(monitors))
 		monitorIDs := make([]int, 0, len(monitors))
 		for i, monitor := range monitors {
-			monitorsWithStatus[i].Monitor = monitor
+			monitorsWithStatus[i] = PublicStatusMonitor{
+				ID:       monitor.ID,
+				Name:     monitor.Name,
+				Type:     monitor.Type,
+				Interval: monitor.Interval,
+				Active:   monitor.Active,
+			}
 			monitorIDs = append(monitorIDs, monitor.ID)
 		}
 
-		// Get latest heartbeat per monitor using individual indexed lookups
+		// Get latest heartbeat per monitor using a single batched DISTINCT ON query
 		lastHeartbeatStatusByMonitor := make(map[int]int, len(monitorIDs))
 		if len(monitorIDs) > 0 {
-			latestByMonitor := make(map[int]models.Heartbeat, len(monitorIDs))
-			for _, mid := range monitorIDs {
-				var hb models.Heartbeat
-				if err := db.Where("monitor_id = ?", mid).
-					Order("time DESC").
-					Limit(1).
-					First(&hb).Error; err == nil {
-					latestByMonitor[mid] = hb
-					lastHeartbeatStatusByMonitor[mid] = hb.Status
+			var latestRows []models.Heartbeat
+			if err := db.Raw(`
+				SELECT DISTINCT ON (monitor_id) *
+				FROM heartbeats
+				WHERE monitor_id IN ?
+				ORDER BY monitor_id, time DESC, id DESC
+			`, monitorIDs).Scan(&latestRows).Error; err == nil {
+				latestByMonitor := make(map[int]models.Heartbeat, len(latestRows))
+				for _, hb := range latestRows {
+					latestByMonitor[hb.MonitorID] = hb
+					lastHeartbeatStatusByMonitor[hb.MonitorID] = hb.Status
 				}
-			}
-
-			for i, monitor := range monitors {
-				if hb, ok := latestByMonitor[monitor.ID]; ok {
-					monitorsWithStatus[i].LastHeartbeat = &hb
+				for i, monitor := range monitors {
+					if hb, ok := latestByMonitor[monitor.ID]; ok {
+						monitorsWithStatus[i].LastHeartbeat = &hb
+					}
 				}
 			}
 		}
@@ -607,17 +680,16 @@ func HandleGetPublicStatusPage(db *gorm.DB) http.HandlerFunc {
 				MonitorID int `gorm:"column:monitor_id"`
 				Status    int `gorm:"column:status"`
 			}
+			var priorRows []lastStatusRow
 			lastStatusByMonitor := make(map[int]int, len(monitorIDs))
-			for _, mid := range monitorIDs {
-				var row lastStatusRow
-				if err := db.Raw(`
-					SELECT monitor_id, status
-					FROM heartbeats
-					WHERE monitor_id = ? AND time < ?
-					ORDER BY time DESC
-					LIMIT 1
-				`, mid, start).Scan(&row).Error; err == nil && row.MonitorID != 0 {
-					lastStatusByMonitor[mid] = row.Status
+			if err := db.Raw(`
+				SELECT DISTINCT ON (monitor_id) monitor_id, status
+				FROM heartbeats
+				WHERE monitor_id IN ? AND time < ?
+				ORDER BY monitor_id, time DESC, id DESC
+			`, monitorIDs, start).Scan(&priorRows).Error; err == nil {
+				for _, row := range priorRows {
+					lastStatusByMonitor[row.MonitorID] = row.Status
 				}
 			}
 
@@ -718,7 +790,11 @@ func HandleGetPublicStatusPage(db *gorm.DB) http.HandlerFunc {
 func HandleGetPublicStatusPageHeartbeats(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		slug := chi.URLParam(r, "slug")
-		monitorID := chi.URLParam(r, "id")
+		monitorID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
+			return
+		}
 
 		// Ensure status page exists and is published
 		var page models.StatusPage
@@ -740,10 +816,13 @@ func HandleGetPublicStatusPageHeartbeats(db *gorm.DB) http.HandlerFunc {
 		// Ensure the monitor belongs to this page AND is still owned by the
 		// page's owner (see HandleGetPublicStatusPage).
 		var count int64
-		db.Table("status_page_monitors").
+		if err := db.Table("status_page_monitors").
 			Joins("INNER JOIN monitors ON monitors.id = status_page_monitors.monitor_id").
 			Where("status_page_monitors.status_page_id = ? AND status_page_monitors.monitor_id = ? AND monitors.user_id = ?", page.ID, monitorID, page.UserID).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify monitor", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Monitor not found", http.StatusNotFound)
 			return
@@ -790,20 +869,27 @@ func HandleGetPublicStatusPageHeartbeats(db *gorm.DB) http.HandlerFunc {
 func HandleGetIncidents(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		pageID := chi.URLParam(r, "id")
+		pageID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid status page ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership
 		var count int64
-		db.Model(&models.StatusPage{}).
+		if err := db.Model(&models.StatusPage{}).
 			Where("id = ? AND user_id = ?", pageID, user.ID).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify status page", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Status page not found", http.StatusNotFound)
 			return
 		}
 
 		var incidents []models.Incident
-		err := db.Where("status_page_id = ?", pageID).
+		err = db.Where("status_page_id = ?", pageID).
 			Order("pin DESC, created_at DESC").
 			Find(&incidents).Error
 
@@ -821,13 +907,20 @@ func HandleGetIncidents(db *gorm.DB) http.HandlerFunc {
 func HandleCreateIncident(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		pageID := chi.URLParam(r, "id")
+		pageID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid status page ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership
 		var count int64
-		db.Model(&models.StatusPage{}).
+		if err := db.Model(&models.StatusPage{}).
 			Where("id = ? AND user_id = ?", pageID, user.ID).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify status page", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Status page not found", http.StatusNotFound)
 			return
@@ -846,9 +939,8 @@ func HandleCreateIncident(db *gorm.DB) http.HandlerFunc {
 		}
 
 		now := time.Now()
-		pageIDInt, _ := strconv.Atoi(pageID)
 		incident := models.Incident{
-			StatusPageID: pageIDInt,
+			StatusPageID: pageID,
 			Title:        req.Title,
 			Content:      req.Content,
 			Style:        req.Style,
@@ -857,7 +949,7 @@ func HandleCreateIncident(db *gorm.DB) http.HandlerFunc {
 			UpdatedAt:    now,
 		}
 
-		err := db.Create(&incident).Error
+		err = db.Create(&incident).Error
 		if err != nil {
 			http.Error(w, "Failed to create incident", http.StatusInternalServerError)
 			return
@@ -873,14 +965,25 @@ func HandleCreateIncident(db *gorm.DB) http.HandlerFunc {
 func HandleDeleteIncident(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		pageID := chi.URLParam(r, "id")
-		incidentID := chi.URLParam(r, "incidentId")
+		pageID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid status page ID", http.StatusBadRequest)
+			return
+		}
+		incidentID, err := strconv.Atoi(chi.URLParam(r, "incidentId"))
+		if err != nil {
+			http.Error(w, "Invalid incident ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership
 		var count int64
-		db.Model(&models.StatusPage{}).
+		if err := db.Model(&models.StatusPage{}).
 			Where("id = ? AND user_id = ?", pageID, user.ID).
-			Count(&count)
+			Count(&count).Error; err != nil {
+			http.Error(w, "Failed to verify status page", http.StatusInternalServerError)
+			return
+		}
 		if count == 0 {
 			http.Error(w, "Status page not found", http.StatusNotFound)
 			return

@@ -21,175 +21,60 @@ func NewStatsAggregator(db *gorm.DB) *StatsAggregator {
 func (a *StatsAggregator) AggregateHourly() error {
 	log.Println("Starting hourly statistics aggregation...")
 
-	// Get all monitors
-	var monitorIDs []int
-	err := a.db.Raw("SELECT id FROM monitors").Scan(&monitorIDs).Error
-	if err != nil {
-		return err
-	}
-
-	now := time.Now()
-	// Aggregate the previous hour
+	now := time.Now().UTC()
 	hourStart := now.Add(-1 * time.Hour).Truncate(time.Hour)
 	hourEnd := hourStart.Add(time.Hour)
 
-	for _, monitorID := range monitorIDs {
-		err := a.aggregateMonitorHourly(monitorID, hourStart, hourEnd)
-		if err != nil {
-			log.Printf("Failed to aggregate hourly stats for monitor %d: %v", monitorID, err)
-			// Continue with other monitors
-		}
+	if err := a.aggregateRange("stat_hourly", hourStart, hourEnd); err != nil {
+		log.Printf("Failed to aggregate hourly stats: %v", err)
+		return err
 	}
 
 	log.Println("Hourly statistics aggregation completed")
 	return nil
 }
 
-// aggregateMonitorHourly aggregates statistics for a single monitor and hour
-func (a *StatsAggregator) aggregateMonitorHourly(monitorID int, hourStart, hourEnd time.Time) error {
-	query := `
-		SELECT
-			MIN(ping) as ping_min,
-			MAX(ping) as ping_max,
-			AVG(ping) as ping_avg,
-			SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) as up_count,
-			SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) as down_count,
-			COUNT(*) as total_count
-		FROM heartbeats
-		WHERE monitor_id = ? AND time >= ? AND time < ?
-	`
-
-	var stats struct {
-		PingMin    *int    `gorm:"column:ping_min"`
-		PingMax    *int    `gorm:"column:ping_max"`
-		PingAvg    *float64 `gorm:"column:ping_avg"`
-		UpCount    int     `gorm:"column:up_count"`
-		DownCount  int     `gorm:"column:down_count"`
-		TotalCount int     `gorm:"column:total_count"`
-	}
-
-	err := a.db.Raw(query, monitorID, hourStart, hourEnd).Scan(&stats).Error
-	if err != nil {
-		return err
-	}
-
-	// Skip if no data
-	if stats.TotalCount == 0 {
-		return nil
-	}
-
-	// Calculate uptime percentage
-	uptimePercentage := 0.0
-	if stats.TotalCount > 0 {
-		uptimePercentage = (float64(stats.UpCount) / float64(stats.TotalCount)) * 100
-	}
-
-	// Insert or update hourly stat
-	upsertQuery := `
-		INSERT INTO stat_hourly (monitor_id, timestamp, ping_min, ping_max, ping_avg, up_count, down_count, uptime_percentage)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(monitor_id, timestamp) DO UPDATE SET
-			ping_min = EXCLUDED.ping_min,
-			ping_max = EXCLUDED.ping_max,
-			ping_avg = EXCLUDED.ping_avg,
-			up_count = EXCLUDED.up_count,
-			down_count = EXCLUDED.down_count,
-			uptime_percentage = EXCLUDED.uptime_percentage
-	`
-
-	pingMin := 0
-	if stats.PingMin != nil {
-		pingMin = *stats.PingMin
-	}
-	pingMax := 0
-	if stats.PingMax != nil {
-		pingMax = *stats.PingMax
-	}
-	pingAvg := 0.0
-	if stats.PingAvg != nil {
-		pingAvg = *stats.PingAvg
-	}
-
-	err = a.db.Exec(upsertQuery,
-		monitorID, hourStart, pingMin, pingMax, pingAvg,
-		stats.UpCount, stats.DownCount, uptimePercentage,
-	).Error
-
-	return err
-}
-
 // AggregateDaily aggregates heartbeat data into daily statistics
 func (a *StatsAggregator) AggregateDaily() error {
 	log.Println("Starting daily statistics aggregation...")
 
-	// Get all monitors
-	var monitorIDs []int
-	err := a.db.Raw("SELECT id FROM monitors").Scan(&monitorIDs).Error
-	if err != nil {
-		return err
-	}
-
-	// Aggregate the previous day
-	yesterday := time.Now().AddDate(0, 0, -1)
-	dayStart := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, yesterday.Location())
+	yesterday := time.Now().UTC().AddDate(0, 0, -1)
+	dayStart := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, time.UTC)
 	dayEnd := dayStart.AddDate(0, 0, 1)
 
-	for _, monitorID := range monitorIDs {
-		err := a.aggregateMonitorDaily(monitorID, dayStart, dayEnd)
-		if err != nil {
-			log.Printf("Failed to aggregate daily stats for monitor %d: %v", monitorID, err)
-			// Continue with other monitors
-		}
+	if err := a.aggregateRange("stat_daily", dayStart, dayEnd); err != nil {
+		log.Printf("Failed to aggregate daily stats: %v", err)
+		return err
 	}
 
 	log.Println("Daily statistics aggregation completed")
 	return nil
 }
 
-// aggregateMonitorDaily aggregates statistics for a single monitor and day
-func (a *StatsAggregator) aggregateMonitorDaily(monitorID int, dayStart, dayEnd time.Time) error {
+// aggregateRange performs a single set-based upsert into stat_hourly or stat_daily.
+// Only status IN (0, 1) count toward uptime, and only UP heartbeats (status = 1)
+// contribute to latency (ping_min, ping_max, ping_avg).
+func (a *StatsAggregator) aggregateRange(table string, windowStart, windowEnd time.Time) error {
 	query := `
+		INSERT INTO ` + table + ` (monitor_id, timestamp, ping_min, ping_max, ping_avg, up_count, down_count, uptime_percentage)
 		SELECT
-			MIN(ping) as ping_min,
-			MAX(ping) as ping_max,
-			AVG(ping) as ping_avg,
-			SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) as up_count,
-			SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) as down_count,
-			COUNT(*) as total_count
+			monitor_id,
+			?,
+			COALESCE(MIN(CASE WHEN status = 1 THEN ping END), 0),
+			COALESCE(MAX(CASE WHEN status = 1 THEN ping END), 0),
+			COALESCE(AVG(CASE WHEN status = 1 THEN ping END), 0),
+			SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END),
+			SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END),
+			CASE
+				WHEN SUM(CASE WHEN status IN (0, 1) THEN 1 ELSE 0 END) > 0
+				THEN (SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END)::double precision / SUM(CASE WHEN status IN (0, 1) THEN 1 ELSE 0 END)) * 100
+				ELSE 0
+			END
 		FROM heartbeats
-		WHERE monitor_id = ? AND time >= ? AND time < ?
-	`
-
-	var stats struct {
-		PingMin    *int    `gorm:"column:ping_min"`
-		PingMax    *int    `gorm:"column:ping_max"`
-		PingAvg    *float64 `gorm:"column:ping_avg"`
-		UpCount    int     `gorm:"column:up_count"`
-		DownCount  int     `gorm:"column:down_count"`
-		TotalCount int     `gorm:"column:total_count"`
-	}
-
-	err := a.db.Raw(query, monitorID, dayStart, dayEnd).Scan(&stats).Error
-	if err != nil {
-		return err
-	}
-
-	// Skip if no data
-	if stats.TotalCount == 0 {
-		return nil
-	}
-
-	// Calculate uptime percentage
-	uptimePercentage := 0.0
-	if stats.TotalCount > 0 {
-		uptimePercentage = (float64(stats.UpCount) / float64(stats.TotalCount)) * 100
-	}
-
-	// Insert or update daily stat
-	upsertQuery := `
-		INSERT INTO stat_daily (monitor_id, timestamp, ping_min, ping_max, ping_avg, up_count, down_count, uptime_percentage)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(monitor_id, timestamp) DO UPDATE SET
+		WHERE time >= ? AND time < ?
+		GROUP BY monitor_id
+		HAVING SUM(CASE WHEN status IN (0, 1) THEN 1 ELSE 0 END) > 0
+		ON CONFLICT (monitor_id, timestamp) DO UPDATE SET
 			ping_min = EXCLUDED.ping_min,
 			ping_max = EXCLUDED.ping_max,
 			ping_avg = EXCLUDED.ping_avg,
@@ -198,23 +83,5 @@ func (a *StatsAggregator) aggregateMonitorDaily(monitorID int, dayStart, dayEnd 
 			uptime_percentage = EXCLUDED.uptime_percentage
 	`
 
-	pingMin := 0
-	if stats.PingMin != nil {
-		pingMin = *stats.PingMin
-	}
-	pingMax := 0
-	if stats.PingMax != nil {
-		pingMax = *stats.PingMax
-	}
-	pingAvg := 0.0
-	if stats.PingAvg != nil {
-		pingAvg = *stats.PingAvg
-	}
-
-	err = a.db.Exec(upsertQuery,
-		monitorID, dayStart, pingMin, pingMax, pingAvg,
-		stats.UpCount, stats.DownCount, uptimePercentage,
-	).Error
-
-	return err
+	return a.db.Exec(query, windowStart, windowStart, windowEnd).Error
 }

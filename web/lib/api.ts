@@ -40,13 +40,19 @@ export interface LinkAccountRequest {
   password: string;
 }
 
-export interface ApiError {
-  message: string;
+export class ApiError extends Error {
   status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
 }
 
 class ApiClient {
   private baseUrl: string;
+  private refreshPromise: Promise<boolean> | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl;
@@ -78,18 +84,16 @@ class ApiClient {
       const canRetry =
         response.status === 401 &&
         !isRetry &&
-        endpoint !== '/api/auth/refresh' &&
-        endpoint !== '/api/auth/login';
+        !endpoint.startsWith('/api/auth/') &&
+        !endpoint.startsWith('/api/status/') &&
+        endpoint !== '/api/user/change-password';
 
       if (canRetry && (await this.tryRefresh())) {
         return this.request<T>(endpoint, options, true);
       }
 
-      const error: ApiError = {
-        message: await response.text(),
-        status: response.status,
-      };
-      throw error;
+      const errorText = await response.text();
+      throw new ApiError(errorText, response.status);
     }
 
     // Handle empty responses
@@ -101,16 +105,30 @@ class ApiClient {
     return JSON.parse(text);
   }
 
+  // Single-flight refresh so concurrent 401s share one refresh rotation call
+  // instead of racing and revoking the token out from under each other.
   private async tryRefresh(): Promise<boolean> {
-    try {
-      const response = await fetch(`${this.baseUrl}/api/auth/refresh`, {
-        method: 'POST',
-        credentials: 'include',
-      });
-      return response.ok;
-    } catch {
-      return false;
+    if (this.refreshPromise) {
+      return this.refreshPromise;
     }
+    this.refreshPromise = (async () => {
+      try {
+        const response = await fetch(`${this.baseUrl}/api/auth/refresh`, {
+          method: 'POST',
+          credentials: 'include',
+        });
+        return response.ok;
+      } catch {
+        return false;
+      } finally {
+        this.refreshPromise = null;
+      }
+    })();
+    return this.refreshPromise;
+  }
+
+  async refreshSession(): Promise<boolean> {
+    return this.tryRefresh();
   }
 
   // Auth endpoints
@@ -141,6 +159,15 @@ class ApiClient {
   // OAuth endpoints
   async getOAuthConfig(): Promise<OAuthConfig> {
     return this.request<OAuthConfig>('/api/auth/oauth/config');
+  }
+
+  getOAuthAuthorizeUrl(): string {
+    return `${this.baseUrl}/api/auth/oauth/authorize`;
+  }
+
+  async oauthCallback(code: string, state: string): Promise<OAuthCallbackResponse> {
+    const params = new URLSearchParams({ code, state });
+    return this.request<OAuthCallbackResponse>(`/api/auth/oauth/callback?${params.toString()}`);
   }
 
   async linkOAuthAccount(data: LinkAccountRequest): Promise<LoginResponse> {
@@ -343,7 +370,8 @@ class ApiClient {
   async getPublicStatusPageHeartbeats(
     slug: string,
     monitorId: number,
-    options?: { limit?: number; period?: '1h' }
+    options?: { limit?: number; period?: '1h' },
+    password?: string
   ): Promise<Heartbeat[]> {
     const params = new URLSearchParams();
     if (options?.limit) {
@@ -352,9 +380,13 @@ class ApiClient {
     if (options?.period) {
       params.append('period', options.period);
     }
+    const headers: Record<string, string> = {};
+    if (password) {
+      headers['X-Status-Page-Password'] = password;
+    }
     const queryString = params.toString();
     const url = `/api/status/${slug}/monitors/${monitorId}/heartbeats${queryString ? `?${queryString}` : ''}`;
-    const result = await this.request<Heartbeat[] | null>(url);
+    const result = await this.request<Heartbeat[] | null>(url, { headers });
     return result || [];
   }
 

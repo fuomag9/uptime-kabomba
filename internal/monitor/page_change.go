@@ -155,8 +155,8 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 		heartbeat.Message = fmt.Sprintf("Failed to acquire Chrome context: %v", err)
 		return heartbeat, nil
 	}
-	defer tabCancel()
 	defer p.pool.Release()
+	defer tabCancel()
 
 	// Navigate and capture
 	screenshotData, htmlContent, runtimeMetrics, err := p.capturePage(tabCtx, monitor.URL, waitTime, viewportWidth, viewportHeight, ignoreSelectors, watchSelectors, customJS)
@@ -181,7 +181,7 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 		Order("created_at DESC").
 		First(&baseline).Error
 
-	timestamp := time.Now().Unix()
+	timestamp := time.Now().UnixNano()
 	screenshotRelPath := filepath.Join(fmt.Sprintf("%d", monitor.ID), fmt.Sprintf("%d_current.png", timestamp))
 	screenshotAbsPath := filepath.Join(p.storagePath, screenshotRelPath)
 
@@ -214,7 +214,11 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 			IsBaseline:     true,
 			CreatedAt:      time.Now(),
 		}
-		p.db.Create(&snapshot)
+		if err := p.db.Create(&snapshot).Error; err != nil {
+			log.Printf("Failed to save baseline snapshot for monitor %d: %v", monitor.ID, err)
+			heartbeat.Message = fmt.Sprintf("Failed to save baseline snapshot: %v", err)
+			return heartbeat, nil
+		}
 
 		heartbeat.Status = StatusUp
 		heartbeat.Message = fmt.Sprintf("Baseline captured - %dms", ping)
@@ -230,9 +234,6 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 	if err != nil {
 		// Baseline file missing - re-establish baseline
 		log.Printf("Baseline screenshot missing for monitor %d, re-establishing", monitor.ID)
-		p.db.Model(&PageChangeSnapshot{}).Where("monitor_id = ? AND is_baseline = ?", monitor.ID, true).
-			Update("is_baseline", false)
-
 		os.WriteFile(screenshotAbsPath+".html", []byte(htmlContent), 0644)
 
 		snapshot := PageChangeSnapshot{
@@ -241,10 +242,25 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 			BaselinePath:   screenshotRelPath,
 			HTMLHash:       htmlHash,
 			RuntimeMetrics: string(runtimeJSON),
+			ChangeScore:    0,
+			ImageScore:     0,
+			HTMLScore:      0,
+			RuntimeScore:   0,
 			IsBaseline:     true,
 			CreatedAt:      time.Now(),
 		}
-		p.db.Create(&snapshot)
+		if err := p.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&PageChangeSnapshot{}).
+				Where("monitor_id = ? AND is_baseline = ?", monitor.ID, true).
+				Update("is_baseline", false).Error; err != nil {
+				return err
+			}
+			return tx.Create(&snapshot).Error
+		}); err != nil {
+			log.Printf("Failed to re-establish baseline snapshot for monitor %d: %v", monitor.ID, err)
+			heartbeat.Message = fmt.Sprintf("Failed to save baseline snapshot: %v", err)
+			return heartbeat, nil
+		}
 
 		heartbeat.Status = StatusUp
 		heartbeat.Message = fmt.Sprintf("Baseline re-established (previous missing) - %dms", ping)
@@ -312,7 +328,9 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 		IsBaseline:     false,
 		CreatedAt:      time.Now(),
 	}
-	p.db.Create(&snapshot)
+	if err := p.db.Create(&snapshot).Error; err != nil {
+		log.Printf("Failed to save snapshot for monitor %d: %v", monitor.ID, err)
+	}
 
 	autoAccept := getConfigBool(monitor, "auto_accept_changes", true)
 
@@ -324,7 +342,7 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 	//   page reverts or user manually resets (delete & recreate monitor)
 	if changeScore < changeThreshold {
 		// Stable - rotate baseline
-		p.rotateBaseline(monitor.ID, &snapshot, screenshotAbsPath, htmlContent)
+		p.rotateBaseline(monitor.ID, &snapshot)
 
 		heartbeat.Status = StatusUp
 		heartbeat.Message = fmt.Sprintf("No significant change (score: %.2f) - %dms", changeScore, ping)
@@ -340,7 +358,7 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 
 		if prevErr == nil && prevSnapshot.HTMLHash == htmlHash && prevSnapshot.ChangeScore >= changeThreshold {
 			// Same changed content seen before - accept as new baseline
-			p.rotateBaseline(monitor.ID, &snapshot, screenshotAbsPath, htmlContent)
+			p.rotateBaseline(monitor.ID, &snapshot)
 
 			heartbeat.Status = StatusUp
 			heartbeat.Message = fmt.Sprintf("Change accepted as new baseline (score: %.2f) - %dms", changeScore, ping)
@@ -361,16 +379,19 @@ func (p *PageChangeMonitor) Check(ctx context.Context, monitor *Monitor) (*Heart
 }
 
 // rotateBaseline marks the given snapshot as the new baseline and demotes the old one.
-func (p *PageChangeMonitor) rotateBaseline(monitorID int, snapshot *PageChangeSnapshot, screenshotAbsPath, htmlContent string) {
-	p.db.Model(&PageChangeSnapshot{}).
-		Where("monitor_id = ? AND is_baseline = ?", monitorID, true).
-		Update("is_baseline", false)
-
+func (p *PageChangeMonitor) rotateBaseline(monitorID int, snapshot *PageChangeSnapshot) {
+	if err := p.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&PageChangeSnapshot{}).
+			Where("monitor_id = ? AND is_baseline = ?", monitorID, true).
+			Update("is_baseline", false).Error; err != nil {
+			return err
+		}
+		return tx.Model(snapshot).Update("is_baseline", true).Error
+	}); err != nil {
+		log.Printf("Failed to rotate baseline for monitor %d: %v", monitorID, err)
+		return
+	}
 	snapshot.IsBaseline = true
-	p.db.Model(snapshot).Update("is_baseline", true)
-
-	// Save HTML alongside new baseline for future granular comparison
-	os.WriteFile(screenshotAbsPath+".html", []byte(htmlContent), 0644)
 }
 
 // capturePage uses Chrome to navigate to a URL and capture screenshot, HTML, and runtime metrics.
@@ -385,46 +406,84 @@ func (p *PageChangeMonitor) capturePage(ctx context.Context, targetURL string, w
 	cfg := GetConfig()
 	ssrfProtection := netsec.NewSSRFProtection(cfg.AllowPrivateIPs, cfg.AllowMetadataEndpoints)
 
-	chromedp.ListenTarget(ctx, func(ev interface{}) {
+	if err := chromedp.Listen(ctx, func(ev any) {
 		reqEv, ok := ev.(*fetch.EventRequestPaused)
 		if !ok {
 			return
 		}
 		go func() {
 			reqURL := reqEv.Request.URL
-			if parsed, parseErr := neturl.Parse(reqURL); parseErr == nil &&
-				parsed.Scheme != "http" && parsed.Scheme != "https" {
-				// Non-network schemes (data:, blob:, about:, etc.) never
-				// reach an attacker-influenced host - let them through.
-				_ = chromedp.Run(ctx, fetch.ContinueRequest(reqEv.RequestID))
+			parsed, parseErr := neturl.Parse(reqURL)
+			if parseErr != nil {
+				log.Printf("page_change: blocked unparseable request URL (%s): %v", reqURL, parseErr)
+				_, _ = chromedp.Call(ctx, fetch.FailRequest, fetch.FailRequestParams{
+					RequestID:   reqEv.RequestID,
+					ErrorReason: network.ErrorReasonBlockedByClient,
+				})
 				return
 			}
-			if err := ssrfProtection.ValidateURL(reqURL); err != nil {
-				log.Printf("page_change: blocked request to disallowed host (%s): %v", reqURL, err)
-				_ = chromedp.Run(ctx, fetch.FailRequest(reqEv.RequestID, network.ErrorReasonBlockedByClient))
-				return
+			switch strings.ToLower(parsed.Scheme) {
+			case "data", "blob", "about":
+				// Safe non-network schemes - let them through.
+				_, _ = chromedp.Call(ctx, fetch.ContinueRequest, fetch.ContinueRequestParams{
+					RequestID: reqEv.RequestID,
+				})
+			case "http", "https":
+				if err := ssrfProtection.ValidateURL(reqURL); err != nil {
+					log.Printf("page_change: blocked request to disallowed host (%s): %v", reqURL, err)
+					_, _ = chromedp.Call(ctx, fetch.FailRequest, fetch.FailRequestParams{
+						RequestID:   reqEv.RequestID,
+						ErrorReason: network.ErrorReasonBlockedByClient,
+					})
+					return
+				}
+				_, _ = chromedp.Call(ctx, fetch.ContinueRequest, fetch.ContinueRequestParams{
+					RequestID: reqEv.RequestID,
+				})
+			case "ws", "wss":
+				if err := ssrfProtection.ValidateHost(parsed.Hostname()); err != nil {
+					log.Printf("page_change: blocked WebSocket to disallowed host (%s): %v", reqURL, err)
+					_, _ = chromedp.Call(ctx, fetch.FailRequest, fetch.FailRequestParams{
+						RequestID:   reqEv.RequestID,
+						ErrorReason: network.ErrorReasonBlockedByClient,
+					})
+					return
+				}
+				_, _ = chromedp.Call(ctx, fetch.ContinueRequest, fetch.ContinueRequestParams{
+					RequestID: reqEv.RequestID,
+				})
+			default:
+				// Explicitly block file://, ftp://, chrome://, view-source:, etc.
+				log.Printf("page_change: blocked request with disallowed scheme (%s)", reqURL)
+				_, _ = chromedp.Call(ctx, fetch.FailRequest, fetch.FailRequestParams{
+					RequestID:   reqEv.RequestID,
+					ErrorReason: network.ErrorReasonBlockedByClient,
+				})
 			}
-			_ = chromedp.Run(ctx, fetch.ContinueRequest(reqEv.RequestID))
 		}()
-	})
+	}); err != nil {
+		return nil, "", nil, fmt.Errorf("failed to register request listener: %w", err)
+	}
 
-	if err := chromedp.Run(ctx, fetch.Enable().WithPatterns([]*fetch.RequestPattern{{URLPattern: "*"}})); err != nil {
+	if _, err := chromedp.Call(ctx, fetch.Enable, fetch.EnableParams{
+		Patterns: []*fetch.RequestPattern{{URLPattern: "*"}},
+	}); err != nil {
 		return nil, "", nil, fmt.Errorf("failed to enable request interception: %w", err)
 	}
 
 	// Set viewport
-	if err := chromedp.Run(ctx, chromedp.EmulateViewport(int64(viewportWidth), int64(viewportHeight))); err != nil {
+	if err := chromedp.Do(ctx, chromedp.EmulateViewport(int64(viewportWidth), int64(viewportHeight))); err != nil {
 		return nil, "", nil, fmt.Errorf("failed to set viewport: %w", err)
 	}
 
 	// Navigate to page
-	if err := chromedp.Run(ctx, chromedp.Navigate(targetURL)); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(targetURL)); err != nil {
 		return nil, "", nil, fmt.Errorf("failed to navigate to %s: %w", targetURL, err)
 	}
 
 	// Wait for page to stabilize
 	if waitTimeMs > 0 {
-		if err := chromedp.Run(ctx, chromedp.Sleep(time.Duration(waitTimeMs)*time.Millisecond)); err != nil {
+		if err := chromedp.Do(ctx, chromedp.Sleep(time.Duration(waitTimeMs)*time.Millisecond)); err != nil {
 			return nil, "", nil, fmt.Errorf("wait interrupted: %w", err)
 		}
 	}
@@ -432,32 +491,34 @@ func (p *PageChangeMonitor) capturePage(ctx context.Context, targetURL string, w
 	// Hide ignored elements before screenshot
 	if len(ignoreSelectors) > 0 {
 		hideJS := buildHideElementsJS(ignoreSelectors)
-		if err := chromedp.Run(ctx, chromedp.Evaluate(hideJS, nil)); err != nil {
+		if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](hideJS)); err != nil {
 			log.Printf("Failed to hide ignore selectors: %v", err)
 		}
 	}
 
 	// Take full-page screenshot
-	if err := chromedp.Run(ctx, chromedp.FullScreenshot(&screenshot, 90)); err != nil {
+	screenshot, err = chromedp.Run(ctx, chromedp.FullScreenshot(90))
+	if err != nil {
 		return nil, "", nil, fmt.Errorf("failed to take screenshot: %w", err)
 	}
 
 	// Restore hidden elements after screenshot
 	if len(ignoreSelectors) > 0 {
 		restoreJS := buildRestoreElementsJS(ignoreSelectors)
-		chromedp.Run(ctx, chromedp.Evaluate(restoreJS, nil))
+		_ = chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](restoreJS))
 	}
 
 	// Capture rendered HTML
-	if err := chromedp.Run(ctx, chromedp.OuterHTML("html", &html, chromedp.ByQuery)); err != nil {
+	html, err = chromedp.Run(ctx, chromedp.OuterHTML(chromedp.CSS("html")))
+	if err != nil {
 		return nil, "", nil, fmt.Errorf("failed to capture HTML: %w", err)
 	}
 
 	// Execute runtime analysis - custom JS is user-provided code intended to run
 	// on their own monitored pages (same as browser console execution)
 	runtimeJS := buildRuntimeAnalysisJS(watchSelectors, customJS)
-	var runtimeResult string
-	if err := chromedp.Run(ctx, chromedp.Evaluate(runtimeJS, &runtimeResult)); err != nil {
+	runtimeResult, err := chromedp.Run(ctx, chromedp.Evaluate[string](runtimeJS))
+	if err != nil {
 		log.Printf("Runtime analysis failed: %v", err)
 		runtimeMetrics = map[string]interface{}{}
 	} else {

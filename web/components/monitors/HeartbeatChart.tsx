@@ -107,7 +107,8 @@ function downsampleData(data: ChartDataPoint[], maxPoints: number): ChartDataPoi
   if (sampled[sampled.length - 1]?.index !== data[data.length - 1]?.index) {
     sampled.push(data[data.length - 1]);
   }
-  return sampled;
+  // Re-index after downsampling so XAxis tickFormatter indexes displayData accurately.
+  return sampled.map((point, i) => ({ ...point, index: i }));
 }
 
 export default function HeartbeatChart({ heartbeats, height = 300 }: HeartbeatChartProps) {

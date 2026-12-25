@@ -124,6 +124,8 @@ export default function MonitorDetailPage() {
       url: monitor!.url,
       interval: monitor!.interval,
       timeout: monitor!.timeout,
+      resend_interval: monitor!.resend_interval,
+      ip_version: monitor!.ip_version,
       active: !monitor!.active,
       config: monitor!.config,
     }),

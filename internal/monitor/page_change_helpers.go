@@ -40,6 +40,9 @@ func compareImages(baseline, current []byte) (float64, []byte, error) {
 	if currBounds.Dy() > maxHeight {
 		maxHeight = currBounds.Dy()
 	}
+	if maxWidth == 0 || maxHeight == 0 {
+		return 0, nil, nil
+	}
 
 	// If dimensions differ significantly, that's a big change
 	if baseBounds.Dx() != currBounds.Dx() || baseBounds.Dy() != currBounds.Dy() {
@@ -258,6 +261,19 @@ func compareRuntime(baseline, current map[string]interface{}) float64 {
 			netRatio = 1.0
 		}
 		scores = append(scores, netRatio*0.5) // Network changes weighted lower
+	}
+
+	// Compare custom JS result if present in either snapshot
+	baseCustom, hasBaseCustom := baseline["custom_js_result"]
+	currCustom, hasCurrCustom := current["custom_js_result"]
+	if hasBaseCustom || hasCurrCustom {
+		baseJSON, _ := json.Marshal(baseCustom)
+		currJSON, _ := json.Marshal(currCustom)
+		if !bytes.Equal(baseJSON, currJSON) {
+			scores = append(scores, 1.0)
+		} else {
+			scores = append(scores, 0)
+		}
 	}
 
 	if len(scores) == 0 {

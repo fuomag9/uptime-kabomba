@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,9 +51,14 @@ func SecurityHeadersMiddleware(cfg *config.Config) func(http.Handler) http.Handl
 	}
 }
 
+type limiterEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 // RateLimiter stores rate limiters per identifier (IP or user)
 type RateLimiter struct {
-	limiters map[string]*rate.Limiter
+	limiters map[string]*limiterEntry
 	mu       sync.RWMutex
 	rate     rate.Limit
 	burst    int
@@ -60,7 +67,7 @@ type RateLimiter struct {
 // NewRateLimiter creates a new rate limiter
 func NewRateLimiter(r rate.Limit, b int) *RateLimiter {
 	return &RateLimiter{
-		limiters: make(map[string]*rate.Limiter),
+		limiters: make(map[string]*limiterEntry),
 		rate:     r,
 		burst:    b,
 	}
@@ -71,28 +78,48 @@ func (rl *RateLimiter) GetLimiter(identifier string) *rate.Limiter {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	limiter, exists := rl.limiters[identifier]
+	now := time.Now()
+	entry, exists := rl.limiters[identifier]
 	if !exists {
-		limiter = rate.NewLimiter(rl.rate, rl.burst)
-		rl.limiters[identifier] = limiter
+		entry = &limiterEntry{
+			limiter:  rate.NewLimiter(rl.rate, rl.burst),
+			lastSeen: now,
+		}
+		rl.limiters[identifier] = entry
+	} else {
+		entry.lastSeen = now
 	}
 
-	return limiter
+	return entry.limiter
 }
 
-// CleanupOldLimiters removes limiters that haven't been used recently
-func (rl *RateLimiter) CleanupOldLimiters() {
+// CleanupOldLimiters periodically evicts idle limiter entries without wiping
+// active rate-limit buckets.
+func (rl *RateLimiter) CleanupOldLimiters(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Minute)
 	go func() {
-		for range ticker.C {
-			rl.mu.Lock()
-			// Simple cleanup - could be improved with last-used tracking
-			if len(rl.limiters) > 10000 {
-				rl.limiters = make(map[string]*rate.Limiter)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				cutoff := time.Now().Add(-30 * time.Minute)
+				rl.mu.Lock()
+				for k, entry := range rl.limiters {
+					if entry.lastSeen.Before(cutoff) {
+						delete(rl.limiters, k)
+					}
+				}
+				rl.mu.Unlock()
+			case <-ctx.Done():
+				return
 			}
-			rl.mu.Unlock()
 		}
 	}()
+}
+
+func requestClientIP(r *http.Request, trustedProxies []*net.IPNet) string {
+	xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+	return ClientIP(r.RemoteAddr, xff, trustedProxies)
 }
 
 // RateLimitMiddleware creates a rate limiting middleware keyed on the
@@ -101,7 +128,7 @@ func (rl *RateLimiter) CleanupOldLimiters() {
 func RateLimitMiddleware(limiter *RateLimiter, trustedProxies []*net.IPNet) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			identifier := ClientIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), trustedProxies)
+			identifier := requestClientIP(r, trustedProxies)
 
 			// Get the rate limiter for this identifier
 			lim := limiter.GetLimiter(identifier)
@@ -121,7 +148,7 @@ func RateLimitMiddleware(limiter *RateLimiter, trustedProxies []*net.IPNet) func
 func StrictRateLimitMiddleware(limiter *RateLimiter, trustedProxies []*net.IPNet) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			identifier := ClientIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), trustedProxies)
+			identifier := requestClientIP(r, trustedProxies)
 
 			// Get the rate limiter for this identifier
 			lim := limiter.GetLimiter(identifier)
@@ -143,7 +170,7 @@ func StrictRateLimitMiddleware(limiter *RateLimiter, trustedProxies []*net.IPNet
 func UserRateLimitMiddleware(limiter *RateLimiter, trustedProxies []*net.IPNet) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			identifier := ClientIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), trustedProxies)
+			identifier := requestClientIP(r, trustedProxies)
 			if user, ok := r.Context().Value(userContextKey).(*models.User); ok {
 				identifier = "user:" + strconv.Itoa(user.ID)
 			}
@@ -230,18 +257,24 @@ func (t *LoginAttemptTracker) RecordSuccess(key string) {
 
 // Cleanup periodically purges stale entries so the map doesn't grow
 // unbounded from usernames tried once and never retried.
-func (t *LoginAttemptTracker) Cleanup() {
+func (t *LoginAttemptTracker) Cleanup(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Minute)
 	go func() {
-		for range ticker.C {
-			t.mu.Lock()
-			now := time.Now()
-			for k, state := range t.attempts {
-				if now.After(state.lockedUntil) && now.Sub(state.lastAttempt) > loginLockoutWindow {
-					delete(t.attempts, k)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				t.mu.Lock()
+				now := time.Now()
+				for k, state := range t.attempts {
+					if now.After(state.lockedUntil) && now.Sub(state.lastAttempt) > loginLockoutWindow {
+						delete(t.attempts, k)
+					}
 				}
+				t.mu.Unlock()
+			case <-ctx.Done():
+				return
 			}
-			t.mu.Unlock()
 		}
 	}()
 }

@@ -8,10 +8,52 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 )
+
+var (
+	metadataPrefixes = mustParsePrefixes([]string{
+		"169.254.169.254/32", // AWS, Azure, GCP metadata
+		"169.254.170.2/32",   // AWS ECS metadata
+		"fd00:ec2::254/128",  // AWS IMDSv2 IPv6
+		"100.100.100.200/32", // Alibaba Cloud metadata
+	})
+
+	privateAndReservedPrefixes = mustParsePrefixes([]string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",     // Link-local / AWS metadata
+		"127.0.0.0/8",        // Loopback
+		"0.0.0.0/8",          // "This" network (RFC 1122)
+		"100.64.0.0/10",      // CGNAT (RFC 6598)
+		"192.0.0.0/24",       // IETF Protocol Assignments
+		"198.18.0.0/15",      // Benchmarking
+		"240.0.0.0/4",        // Reserved for future use
+		"255.255.255.255/32", // Broadcast
+		"fc00::/7",           // Unique local address
+		"fe80::/10",          // Link-local
+		"::1/128",            // Loopback
+		"::/128",             // Unspecified
+		"64:ff9b::/96",       // NAT64 well-known prefix
+		"64:ff9b:1::/48",     // NAT64 local-use prefix
+		"::ffff:0:0:0/96",    // IPv4-translated addresses
+		"2002::/16",          // 6to4
+		"2001::/32",          // Teredo
+		"100::/64",           // Discard-only
+	})
+)
+
+func mustParsePrefixes(cidrs []string) []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		prefixes = append(prefixes, netip.MustParsePrefix(cidr))
+	}
+	return prefixes
+}
 
 // SSRFProtection validates hostnames/URLs to prevent Server-Side Request
 // Forgery attacks against private networks and cloud metadata endpoints.
@@ -79,6 +121,13 @@ func (s *SSRFProtection) hostnameFromURL(rawURL string) (string, error) {
 // than letting a dialer re-resolve the hostname later) are not vulnerable to
 // DNS-rebinding TOCTOU races.
 func (s *SSRFProtection) ResolveHost(hostname string) (net.IP, error) {
+	return s.ResolveHostContext(context.Background(), hostname, "ip")
+}
+
+// ResolveHostContext resolves hostname respecting ctx and network ("ip4",
+// "ip6", "tcp4", "tcp6", "udp4", "udp6", or "ip"), validates every resolved
+// IP against the SSRF policy, and returns one validated IP.
+func (s *SSRFProtection) ResolveHostContext(ctx context.Context, hostname, network string) (net.IP, error) {
 	if hostname == "" {
 		return nil, fmt.Errorf("hostname is required")
 	}
@@ -87,15 +136,23 @@ func (s *SSRFProtection) ResolveHost(hostname string) (net.IP, error) {
 		return nil, fmt.Errorf("access to this hostname is not allowed")
 	}
 
+	ipNet := mapLookupNetwork(network)
+
 	// IP literal (including bracketed IPv6 like "[::1]") - no DNS involved.
 	if ip := net.ParseIP(strings.Trim(hostname, "[]")); ip != nil {
+		if ipNet == "ip4" && ip.To4() == nil {
+			return nil, fmt.Errorf("IP address %s is not an IPv4 address", ip.String())
+		}
+		if ipNet == "ip6" && ip.To4() != nil {
+			return nil, fmt.Errorf("IP address %s is not an IPv6 address", ip.String())
+		}
 		if err := s.validateIP(ip); err != nil {
 			return nil, fmt.Errorf("IP address %s is not allowed: %w", ip.String(), err)
 		}
 		return ip, nil
 	}
 
-	ips, err := net.LookupIP(hostname)
+	ips, err := net.DefaultResolver.LookupIP(ctx, ipNet, hostname)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve hostname: %w", err)
 	}
@@ -116,6 +173,17 @@ func (s *SSRFProtection) ResolveHost(hostname string) (net.IP, error) {
 	return ips[0], nil
 }
 
+func mapLookupNetwork(network string) string {
+	switch network {
+	case "tcp4", "udp4", "ip4":
+		return "ip4"
+	case "tcp6", "udp6", "ip6":
+		return "ip6"
+	default:
+		return "ip"
+	}
+}
+
 // SafeDialContext returns a DialContext-compatible function that resolves,
 // validates, and pins the destination IP atomically for every connection
 // attempt, dialing the validated IP literal directly instead of a hostname.
@@ -130,7 +198,7 @@ func (s *SSRFProtection) SafeDialContext(baseDialer *net.Dialer) func(ctx contex
 			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
 		}
 
-		ip, err := s.ResolveHost(host)
+		ip, err := s.ResolveHostContext(ctx, host, network)
 		if err != nil {
 			return nil, err
 		}
@@ -141,16 +209,16 @@ func (s *SSRFProtection) SafeDialContext(baseDialer *net.Dialer) func(ctx contex
 
 // isBlockedHostname checks if a hostname is explicitly blocked.
 func (s *SSRFProtection) isBlockedHostname(hostname string) bool {
-	hostname = strings.ToLower(hostname)
+	hostname = strings.ToLower(strings.TrimSuffix(strings.Trim(hostname, "[]"), "."))
 
 	// Block common localhost variations
 	localhostVariations := []string{
 		"localhost",
 		"localhost.localdomain",
 		"127.0.0.1",
-		"[::1]",
 		"::1",
 		"0.0.0.0",
+		"::",
 	}
 
 	if slices.Contains(localhostVariations, hostname) {
@@ -164,6 +232,7 @@ func (s *SSRFProtection) isBlockedHostname(hostname string) bool {
 			"metadata.google.internal",
 			"169.254.170.2", // AWS ECS metadata
 			"fd00:ec2::254", // AWS IMDSv2 IPv6
+			"100.100.100.200",
 		}
 
 		for _, blocked := range metadataEndpoints {
@@ -178,74 +247,46 @@ func (s *SSRFProtection) isBlockedHostname(hostname string) bool {
 
 // validateIP checks if an IP address is allowed.
 func (s *SSRFProtection) validateIP(ip net.IP) error {
-	// If private IPs are allowed, skip checks
-	if s.allowPrivateIPs {
-		return nil
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return fmt.Errorf("invalid IP address")
 	}
+	addr = addr.Unmap()
 
-	// Check for private IP ranges
-	if s.isPrivateIP(ip) {
-		return fmt.Errorf("access to private IP addresses is not allowed")
-	}
-
-	// Check for loopback
-	if ip.IsLoopback() {
-		return fmt.Errorf("access to loopback addresses is not allowed")
-	}
-
-	// Check for link-local
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return fmt.Errorf("access to link-local addresses is not allowed")
-	}
-
-	// Check for multicast
-	if ip.IsMulticast() {
-		return fmt.Errorf("access to multicast addresses is not allowed")
-	}
-
-	// Check for unspecified (0.0.0.0 or ::)
-	if ip.IsUnspecified() {
-		return fmt.Errorf("access to unspecified addresses is not allowed")
-	}
-
-	return nil
-}
-
-// isPrivateIP checks if an IP is in a private range.
-func (s *SSRFProtection) isPrivateIP(ip net.IP) bool {
-	// Private IPv4 ranges
-	privateRanges := []string{
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"169.254.0.0/16", // Link-local / AWS metadata
-		"127.0.0.0/8",    // Loopback
-	}
-
-	for _, cidr := range privateRanges {
-		_, network, _ := net.ParseCIDR(cidr)
-		if network.Contains(ip) {
-			return true
-		}
-	}
-
-	// Private IPv6 ranges
-	if ip.To4() == nil {
-		// IPv6
-		privateV6Ranges := []string{
-			"fc00::/7",  // Unique local address
-			"fe80::/10", // Link-local
-			"::1/128",   // Loopback
-			"fd00::/8",  // Unique local address (more specific)
-		}
-
-		for _, cidr := range privateV6Ranges {
-			_, network, _ := net.ParseCIDR(cidr)
-			if network.Contains(ip) {
-				return true
+	// Always block cloud metadata endpoints when allowMetadataEndpoints is
+	// false, even if allowPrivateIPs is true.
+	if !s.allowMetadataEndpoints {
+		for _, prefix := range metadataPrefixes {
+			if prefix.Contains(addr) {
+				return fmt.Errorf("access to cloud metadata endpoints is not allowed")
 			}
 		}
 	}
 
-	return false
+	// If private IPs are allowed, skip remaining private-range checks.
+	if s.allowPrivateIPs {
+		return nil
+	}
+
+	// Check pre-parsed private and reserved IPv4/IPv6 ranges.
+	for _, prefix := range privateAndReservedPrefixes {
+		if prefix.Contains(addr) {
+			return fmt.Errorf("access to private or reserved IP addresses is not allowed")
+		}
+	}
+
+	if addr.IsLoopback() {
+		return fmt.Errorf("access to loopback addresses is not allowed")
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return fmt.Errorf("access to link-local addresses is not allowed")
+	}
+	if addr.IsMulticast() {
+		return fmt.Errorf("access to multicast addresses is not allowed")
+	}
+	if addr.IsUnspecified() {
+		return fmt.Errorf("access to unspecified addresses is not allowed")
+	}
+
+	return nil
 }

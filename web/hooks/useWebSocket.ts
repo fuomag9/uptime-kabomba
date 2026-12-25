@@ -3,15 +3,18 @@
 import { useEffect, useState, useRef } from 'react';
 import { wsClient, WebSocketMessage } from '@/lib/websocket';
 
-export function useWebSocket() {
+export function useWebSocket(enabled = true) {
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
-    // Connect to WebSocket if not already connected. Auth is via the
-    // access_token cookie, sent automatically on the handshake.
-    if (!wsClient.isConnected()) {
-      wsClient.connect();
+    if (!enabled) {
+      setConnected(false);
+      return;
     }
+
+    // Connect to WebSocket if not already connected/connecting. Auth is via the
+    // access_token cookie, sent automatically on the handshake.
+    wsClient.connect();
 
     // Setup event listeners
     const handleConnected = () => setConnected(true);
@@ -31,7 +34,7 @@ export function useWebSocket() {
       wsClient.off('disconnected', handleDisconnected);
       // Don't disconnect - WebSocket should stay alive across navigation
     };
-  }, []);
+  }, [enabled]);
 
   return { connected, client: wsClient };
 }
@@ -65,7 +68,7 @@ export function useHeartbeat(monitorId: number) {
   const [heartbeat, setHeartbeat] = useState<any>(null);
 
   useWebSocketMessage('heartbeat', (payload) => {
-    if (payload.monitorId === monitorId) {
+    if (payload.monitor_id === monitorId) {
       setHeartbeat(payload);
     }
   });

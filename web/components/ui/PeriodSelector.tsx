@@ -75,7 +75,13 @@ export default function PeriodSelector({
     }
   };
 
+  const isValidRange =
+    !Number.isNaN(tempStart.getTime()) &&
+    !Number.isNaN(tempEnd.getTime()) &&
+    tempStart < tempEnd;
+
   const handleCustomApply = () => {
+    if (!isValidRange) return;
     onChange('custom', { start: tempStart, end: tempEnd });
     setShowCustomPicker(false);
   };
@@ -119,6 +125,11 @@ export default function PeriodSelector({
             key={option.value}
             value={option.value}
             title={option.description}
+            onClick={() => {
+              if (option.value === 'custom' && value === 'custom') {
+                setShowCustomPicker(true);
+              }
+            }}
           >
             {option.label}
           </ToggleGroupItem>
@@ -136,8 +147,13 @@ export default function PeriodSelector({
               <Label>Start Date & Time</Label>
               <Input
                 type="datetime-local"
-                value={formatDateForInput(tempStart)}
-                onChange={(e) => setTempStart(new Date(e.target.value))}
+                value={Number.isNaN(tempStart.getTime()) ? '' : formatDateForInput(tempStart)}
+                onChange={(e) => {
+                  const d = new Date(e.target.value);
+                  if (!Number.isNaN(d.getTime())) {
+                    setTempStart(d);
+                  }
+                }}
               />
             </div>
 
@@ -145,8 +161,13 @@ export default function PeriodSelector({
               <Label>End Date & Time</Label>
               <Input
                 type="datetime-local"
-                value={formatDateForInput(tempEnd)}
-                onChange={(e) => setTempEnd(new Date(e.target.value))}
+                value={Number.isNaN(tempEnd.getTime()) ? '' : formatDateForInput(tempEnd)}
+                onChange={(e) => {
+                  const d = new Date(e.target.value);
+                  if (!Number.isNaN(d.getTime())) {
+                    setTempEnd(d);
+                  }
+                }}
               />
             </div>
           </div>
@@ -158,7 +179,7 @@ export default function PeriodSelector({
             >
               Cancel
             </Button>
-            <Button onClick={handleCustomApply}>
+            <Button onClick={handleCustomApply} disabled={!isValidRange}>
               Apply
             </Button>
           </div>

@@ -1,15 +1,26 @@
 "use client";
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { apiClient } from '@/lib/api';
 import { safeDecodeURIComponent } from '@/lib/utils';
 
 export default function OAuthCallbackContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [error, setError] = useState<string | null>(null);
+  const handledRef = useRef(false);
 
   useEffect(() => {
+    // Guard against React StrictMode double-executing the one-time OAuth callback.
+    if (handledRef.current) return;
+    handledRef.current = true;
+
+    let redirectTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleLoginRedirect = () => {
+      redirectTimer = setTimeout(() => router.push('/login'), 3000);
+    };
+
     const handleCallback = async () => {
       const code = searchParams.get('code');
       const state = searchParams.get('state');
@@ -18,58 +29,61 @@ export default function OAuthCallbackContent() {
       // Handle OAuth provider error
       if (errorParam) {
         setError(safeDecodeURIComponent(errorParam));
-        setTimeout(() => router.push('/login'), 3000);
+        scheduleLoginRedirect();
         return;
       }
 
       // Validate required parameters
       if (!code || !state) {
         setError('Invalid OAuth callback - missing code or state');
-        setTimeout(() => router.push('/login'), 3000);
+        scheduleLoginRedirect();
         return;
       }
 
       try {
-        // Call backend callback endpoint (use relative URL for Next.js proxy).
-        // On success the response sets the session as HttpOnly cookies
-        // directly - there's no token in the JSON body to store.
-        const response = await fetch(
-          `/api/auth/oauth/callback?code=${code}&state=${state}`,
-          { credentials: 'include' }
-        );
-
-        if (!response.ok) {
-          throw new Error(`OAuth callback failed: ${response.statusText}`);
-        }
-
-        const data = await response.json();
+        // Call backend callback endpoint via apiClient (properly encodes query params).
+        // On success the response sets the session as HttpOnly cookies directly.
+        const data = await apiClient.oauthCallback(code, state);
 
         // Handle different response actions
         if (data.action === 'login' || data.action === 'register') {
           router.push('/monitors');
         } else if (data.action === 'link_required') {
-          // Redirect to login with linking data
-          const params = new URLSearchParams({
-            action: 'link_required',
-            linking_token: data.linking_token || '',
-            email: data.email || '',
-            message: data.message || 'Account linking required',
-          });
-          router.push(`/login?${params.toString()}`);
+          // Pass linking_token via sessionStorage instead of URL query params so it
+          // never leaks into browser history, Referer headers, or server access logs.
+          try {
+            sessionStorage.setItem(
+              'oauth_linking',
+              JSON.stringify({
+                linking_token: data.linking_token || '',
+                email: data.email || '',
+                message: data.message || 'Account linking required',
+              })
+            );
+          } catch {
+            // Ignore storage errors and still navigate
+          }
+          router.push('/login?action=link_required');
         } else if (data.action === 'error') {
           setError(data.message || 'OAuth authentication failed');
-          setTimeout(() => router.push('/login'), 3000);
+          scheduleLoginRedirect();
         } else {
           throw new Error(`Unknown response action: ${data.action}`);
         }
       } catch (err: any) {
         console.error('OAuth callback error:', err);
         setError(err.message || 'OAuth callback processing failed');
-        setTimeout(() => router.push('/login'), 3000);
+        scheduleLoginRedirect();
       }
     };
 
     handleCallback();
+
+    return () => {
+      if (redirectTimer) {
+        clearTimeout(redirectTimer);
+      }
+    };
   }, [router, searchParams]);
 
   return (

@@ -81,7 +81,7 @@ func ClientIP(remoteAddr, xForwardedFor string, trustedProxies []*net.IPNet) str
 			continue
 		}
 		if !isTrustedProxy(ip, trustedProxies) {
-			return candidate
+			return ip.String()
 		}
 	}
 

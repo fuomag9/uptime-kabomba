@@ -72,23 +72,22 @@ func HandleGetMonitors(db *gorm.DB) http.HandlerFunc {
 		}
 
 		if len(monitorIDs) > 0 {
-			// Use individual indexed lookups instead of DISTINCT ON which
-			// can be slow on large heartbeats tables. Each query hits the
-			// (monitor_id, time DESC) index and returns instantly with LIMIT 1.
-			latestByMonitor := make(map[int]models.Heartbeat, len(monitorIDs))
-			for _, mid := range monitorIDs {
-				var hb models.Heartbeat
-				if err := db.Where("monitor_id = ?", mid).
-					Order("time DESC").
-					Limit(1).
-					First(&hb).Error; err == nil {
-					latestByMonitor[mid] = hb
+			// Batched DISTINCT ON lookup hits (monitor_id, time DESC, id DESC) index once.
+			var latestRows []models.Heartbeat
+			if err := db.Raw(`
+				SELECT DISTINCT ON (monitor_id) *
+				FROM heartbeats
+				WHERE monitor_id IN ?
+				ORDER BY monitor_id, time DESC, id DESC
+			`, monitorIDs).Scan(&latestRows).Error; err == nil {
+				latestByMonitor := make(map[int]models.Heartbeat, len(latestRows))
+				for _, hb := range latestRows {
+					latestByMonitor[hb.MonitorID] = hb
 				}
-			}
-
-			for i, mon := range monitors {
-				if hb, ok := latestByMonitor[mon.ID]; ok {
-					monitorsWithStatus[i].LastHeartbeat = &hb
+				for i, mon := range monitors {
+					if hb, ok := latestByMonitor[mon.ID]; ok {
+						monitorsWithStatus[i].LastHeartbeat = &hb
+					}
 				}
 			}
 		}
@@ -102,10 +101,14 @@ func HandleGetMonitors(db *gorm.DB) http.HandlerFunc {
 func HandleGetMonitor(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		monitorID := chi.URLParam(r, "id")
+		monitorID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
+			return
+		}
 
 		var mon models.Monitor
-		err := db.Where("id = ? AND user_id = ?", monitorID, user.ID).
+		err = db.Where("id = ? AND user_id = ?", monitorID, user.ID).
 			First(&mon).Error
 
 		if err != nil {
@@ -124,30 +127,58 @@ func HandleGetMonitor(db *gorm.DB) http.HandlerFunc {
 	}
 }
 
+type monitorWriteRequest struct {
+	Name           string                 `json:"name"`
+	Type           string                 `json:"type"`
+	URL            string                 `json:"url"`
+	Interval       int                    `json:"interval"`
+	Timeout        int                    `json:"timeout"`
+	ResendInterval int                    `json:"resend_interval"`
+	IPVersion      string                 `json:"ip_version"`
+	Active         *bool                  `json:"active"`
+	Config         map[string]interface{} `json:"config"`
+}
+
 // HandleCreateMonitor creates a new monitor
 func HandleCreateMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
 
-		var mon models.Monitor
-		if err := json.NewDecoder(r.Body).Decode(&mon); err != nil {
+		var req monitorWriteRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
 			return
 		}
 
-		// Set user ID
-		mon.UserID = user.ID
+		// Explicit DTO mapping prevents mass assignment of id, user_id, or notifications_configured.
+		mon := models.Monitor{
+			UserID:         user.ID,
+			Name:           req.Name,
+			Type:           req.Type,
+			URL:            req.URL,
+			Interval:       req.Interval,
+			Timeout:        req.Timeout,
+			ResendInterval: req.ResendInterval,
+			IPVersion:      req.IPVersion,
+			Active:         true,
+			Config:         req.Config,
+			CreatedAt:      time.Now().UTC(),
+			UpdatedAt:      time.Now().UTC(),
+		}
 
 		// Set defaults
 		if mon.Interval == 0 {
 			mon.Interval = 60
 		}
-		if mon.Timeout == 0 {
+		if mon.Timeout <= 0 {
 			mon.Timeout = 30
 		}
-		mon.Active = true
-		mon.CreatedAt = time.Now()
-		mon.UpdatedAt = time.Now()
+		if mon.IPVersion == "" {
+			mon.IPVersion = "auto"
+		}
+		if mon.ResendInterval < 0 {
+			mon.ResendInterval = 0
+		}
 
 		// Validate monitor type
 		monitorType, ok := monitor.GetMonitorType(mon.Type)
@@ -161,14 +192,16 @@ func HandleCreateMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 			return
 		}
 
-		// Convert to internal monitor type for validation
+		// Convert to internal monitor type for validation and execution
 		internalMon := &monitor.Monitor{
-			Name:     mon.Name,
-			Type:     mon.Type,
-			URL:      mon.URL,
-			Interval: mon.Interval,
-			Timeout:  mon.Timeout,
-			Config:   mon.Config,
+			Name:           mon.Name,
+			Type:           mon.Type,
+			URL:            mon.URL,
+			Interval:       mon.Interval,
+			Timeout:        mon.Timeout,
+			ResendInterval: mon.ResendInterval,
+			IPVersion:      mon.IPVersion,
+			Config:         mon.Config,
 		}
 
 		// Validate configuration
@@ -208,8 +241,8 @@ func HandleUpdateMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 		user := r.Context().Value(userContextKey).(*models.User)
 		monitorID := chi.URLParam(r, "id")
 
-		var mon models.Monitor
-		if err := json.NewDecoder(r.Body).Decode(&mon); err != nil {
+		var req monitorWriteRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
 			return
 		}
@@ -220,16 +253,60 @@ func HandleUpdateMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
 			return
 		}
-		mon.ID = id
 
-		// Verify ownership
-		var count int64
-		db.Model(&models.Monitor{}).
-			Where("id = ? AND user_id = ?", mon.ID, user.ID).
-			Count(&count)
-		if count == 0 {
-			http.Error(w, "Monitor not found", http.StatusNotFound)
+		// Load existing monitor to verify ownership and preserve omitted fields
+		var existing models.Monitor
+		if err := db.Where("id = ? AND user_id = ?", id, user.ID).First(&existing).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				http.Error(w, "Monitor not found", http.StatusNotFound)
+			} else {
+				http.Error(w, "Failed to fetch monitor", http.StatusInternalServerError)
+			}
 			return
+		}
+
+		active := existing.Active
+		if req.Active != nil {
+			active = *req.Active
+		}
+		timeout := req.Timeout
+		if timeout <= 0 {
+			timeout = existing.Timeout
+			if timeout <= 0 {
+				timeout = 30
+			}
+		}
+		ipVersion := req.IPVersion
+		if ipVersion == "" {
+			ipVersion = existing.IPVersion
+			if ipVersion == "" {
+				ipVersion = "auto"
+			}
+		}
+		resendInterval := req.ResendInterval
+		if resendInterval < 0 {
+			resendInterval = 0
+		}
+		cfg := req.Config
+		if cfg == nil {
+			cfg = existing.Config
+		}
+
+		mon := models.Monitor{
+			ID:             id,
+			UserID:         user.ID,
+			Name:           req.Name,
+			Type:           req.Type,
+			URL:            req.URL,
+			Interval:       req.Interval,
+			Timeout:        timeout,
+			ResendInterval: resendInterval,
+			IPVersion:      ipVersion,
+			Active:         active,
+			Config:         cfg,
+			ConfigRaw:      existing.ConfigRaw,
+			CreatedAt:      existing.CreatedAt,
+			UpdatedAt:      time.Now().UTC(),
 		}
 
 		// Validate monitor type
@@ -244,17 +321,19 @@ func HandleUpdateMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 			return
 		}
 
-		// Convert to internal monitor type for validation
+		// Convert to internal monitor type for validation and execution
 		internalMon := &monitor.Monitor{
-			ID:       mon.ID,
-			UserID:   user.ID,
-			Name:     mon.Name,
-			Type:     mon.Type,
-			URL:      mon.URL,
-			Interval: mon.Interval,
-			Timeout:  mon.Timeout,
-			Active:   mon.Active,
-			Config:   mon.Config,
+			ID:             mon.ID,
+			UserID:         user.ID,
+			Name:           mon.Name,
+			Type:           mon.Type,
+			URL:            mon.URL,
+			Interval:       mon.Interval,
+			Timeout:        mon.Timeout,
+			ResendInterval: mon.ResendInterval,
+			IPVersion:      mon.IPVersion,
+			Active:         mon.Active,
+			Config:         mon.Config,
 		}
 
 		// Validate configuration
@@ -269,7 +348,6 @@ func HandleUpdateMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 			http.Error(w, "Failed to marshal config: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		mon.UpdatedAt = time.Now()
 
 		// Update database
 		err = db.Model(&models.Monitor{}).
@@ -318,12 +396,8 @@ func HandleDeleteMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 			return
 		}
 
-		// Stop monitoring
-		if executor != nil {
-			executor.StopMonitor(id)
-		}
-
-		// Delete from database
+		// Delete with ownership check FIRST so callers cannot stop another
+		// user's monitor via IDOR.
 		result := db.Where("id = ? AND user_id = ?", id, user.ID).
 			Delete(&models.Monitor{})
 
@@ -335,6 +409,11 @@ func HandleDeleteMonitor(db *gorm.DB, executor MonitorExecutor) http.HandlerFunc
 		if result.RowsAffected == 0 {
 			http.Error(w, "Monitor not found", http.StatusNotFound)
 			return
+		}
+
+		// Only stop monitoring after ownership-verified deletion succeeded.
+		if executor != nil {
+			executor.StopMonitor(id)
 		}
 
 		w.WriteHeader(http.StatusNoContent)
@@ -349,15 +428,22 @@ const maxHeartbeatsLimit = 5000
 func HandleGetHeartbeats(db *gorm.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := r.Context().Value(userContextKey).(*models.User)
-		monitorID := chi.URLParam(r, "id")
+		monitorID, err := strconv.Atoi(chi.URLParam(r, "id"))
+		if err != nil {
+			http.Error(w, "Invalid monitor ID", http.StatusBadRequest)
+			return
+		}
 
 		// Verify ownership before returning any heartbeat data. Return 404
 		// (not 403) on both "doesn't exist" and "not yours" so this endpoint
 		// can't be used to enumerate other tenants' monitor IDs.
 		var owned int64
-		db.Model(&models.Monitor{}).
+		if err := db.Model(&models.Monitor{}).
 			Where("id = ? AND user_id = ?", monitorID, user.ID).
-			Count(&owned)
+			Count(&owned).Error; err != nil {
+			http.Error(w, "Failed to verify monitor", http.StatusInternalServerError)
+			return
+		}
 		if owned == 0 {
 			http.Error(w, "Monitor not found", http.StatusNotFound)
 			return
@@ -468,7 +554,7 @@ func HandleGetHeartbeats(db *gorm.DB) http.HandlerFunc {
 		}
 
 		var heartbeats []monitor.Heartbeat
-		err := query.Order("time DESC").
+		err = query.Order("time DESC").
 			Limit(limit).
 			Find(&heartbeats).Error
 
@@ -519,15 +605,6 @@ func HandleGetMonitorNotifications(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
-		// Parse config JSON for each notification
-		for i := range notifications {
-			if notifications[i].Config != "" {
-				if err := json.Unmarshal([]byte(notifications[i].Config), new(make(map[string]interface{}))); err == nil {
-					// Just verify parsing works, frontend will use the string
-				}
-			}
-		}
-
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(notifications)
 	}
@@ -571,11 +648,21 @@ func HandleUpdateMonitorNotifications(db *gorm.DB) http.HandlerFunc {
 			return
 		}
 
+		// Deduplicate notification IDs before validation and insertion
+		uniqueNotificationIDs := make([]int, 0, len(req.NotificationIDs))
+		seenNotifs := make(map[int]struct{}, len(req.NotificationIDs))
+		for _, nid := range req.NotificationIDs {
+			if _, ok := seenNotifs[nid]; !ok {
+				seenNotifs[nid] = struct{}{}
+				uniqueNotificationIDs = append(uniqueNotificationIDs, nid)
+			}
+		}
+
 		// Verify all notification IDs belong to user
-		if len(req.NotificationIDs) > 0 {
+		if len(uniqueNotificationIDs) > 0 {
 			var count int64
 			err = db.Model(&models.Notification{}).
-				Where("id IN ? AND user_id = ?", req.NotificationIDs, user.ID).
+				Where("id IN ? AND user_id = ?", uniqueNotificationIDs, user.ID).
 				Count(&count).Error
 
 			if err != nil {
@@ -583,7 +670,7 @@ func HandleUpdateMonitorNotifications(db *gorm.DB) http.HandlerFunc {
 				return
 			}
 
-			if int(count) != len(req.NotificationIDs) {
+			if int(count) != len(uniqueNotificationIDs) {
 				http.Error(w, "One or more notification IDs are invalid", http.StatusBadRequest)
 				return
 			}
@@ -605,7 +692,7 @@ func HandleUpdateMonitorNotifications(db *gorm.DB) http.HandlerFunc {
 				}
 			} else {
 				// Insert new associations
-				for _, notificationID := range req.NotificationIDs {
+				for _, notificationID := range uniqueNotificationIDs {
 					if err := tx.Exec("INSERT INTO monitor_notifications (monitor_id, notification_id) VALUES (?, ?)", monitorID, notificationID).Error; err != nil {
 						return err
 					}

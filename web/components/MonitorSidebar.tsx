@@ -164,6 +164,7 @@ export function MonitorSidebar({
 
   const mobileNavLinks = [
     { href: '/notifications', label: 'Notifications', isActive: pathname === '/notifications' },
+    { href: '/certificates', label: 'Certificates', isActive: pathname === '/certificates' },
     { href: '/status-pages', label: 'Status Pages', isActive: pathname === '/status-pages' },
     { href: '/settings', label: 'Settings', isActive: pathname === '/settings' },
   ];

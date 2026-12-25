@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"time"
 )
@@ -47,19 +48,19 @@ func (t *TelegramProvider) Send(ctx context.Context, notification *Notification,
 		statusEmoji = "ℹ️"
 	}
 
-	text := fmt.Sprintf("<b>%s %s</b>\n\n", statusEmoji, message.Title)
-	text += fmt.Sprintf("%s\n\n", message.Body)
-	text += fmt.Sprintf("<b>Monitor:</b> %s\n", message.MonitorName)
+	text := fmt.Sprintf("<b>%s %s</b>\n\n", statusEmoji, html.EscapeString(message.Title))
+	text += fmt.Sprintf("%s\n\n", html.EscapeString(message.Body))
+	text += fmt.Sprintf("<b>Monitor:</b> %s\n", html.EscapeString(message.MonitorName))
 
 	if message.MonitorURL != "" {
-		text += fmt.Sprintf("<b>URL:</b> %s\n", message.MonitorURL)
+		text += fmt.Sprintf("<b>URL:</b> %s\n", html.EscapeString(message.MonitorURL))
 	}
 
 	if message.Ping > 0 {
 		text += fmt.Sprintf("<b>Response Time:</b> %dms\n", message.Ping)
 	}
 
-	text += fmt.Sprintf("<b>Time:</b> %s", message.Time)
+	text += fmt.Sprintf("<b>Time:</b> %s", html.EscapeString(message.Time))
 
 	// Build payload
 	payload := map[string]interface{}{
@@ -85,7 +86,8 @@ func (t *TelegramProvider) Send(ctx context.Context, notification *Notification,
 
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newSafeHTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send Telegram message: %w", err)

@@ -35,12 +35,31 @@ export default function LoginContent() {
       console.error('Failed to check OAuth config:', err);
     });
 
-    // Check for OAuth callback data in URL
+    // Check for OAuth callback data (prefer sessionStorage over URL params)
     const action = searchParams.get('action');
     if (action === 'link_required') {
-      const token = searchParams.get('linking_token');
-      const email = searchParams.get('email');
-      const message = searchParams.get('message');
+      let token: string | null = null;
+      let email: string | null = null;
+      let message: string | null = null;
+
+      try {
+        const stored = sessionStorage.getItem('oauth_linking');
+        if (stored) {
+          sessionStorage.removeItem('oauth_linking');
+          const parsed = JSON.parse(stored);
+          token = parsed.linking_token || null;
+          email = parsed.email || null;
+          message = parsed.message || null;
+        }
+      } catch {
+        // Ignore storage errors
+      }
+
+      if (!token) {
+        token = searchParams.get('linking_token');
+        email = searchParams.get('email');
+        message = searchParams.get('message');
+      }
 
       if (token && email) {
         setShowLinkingForm(true);
@@ -73,9 +92,7 @@ export default function LoginContent() {
   };
 
   const handleOAuthLogin = () => {
-    // Redirect to OAuth authorization endpoint
-    // Use relative URL since Next.js rewrites proxy /api/* to backend
-    window.location.href = '/api/auth/oauth/authorize';
+    window.location.href = apiClient.getOAuthAuthorizeUrl();
   };
 
   const handleLinkAccount = async (e: React.FormEvent) => {

@@ -83,7 +83,7 @@ export default function MonitorForm({ initialData, monitorId, notificationsConfi
     keyword: (initialData?.config?.keyword as string) || '',
     invertKeyword: (initialData?.config?.invert_keyword as boolean) || false,
     ignoreTLS: (initialData?.config?.ignore_tls as boolean) || false,
-    maxRedirects: (initialData?.config?.max_redirects as number) || 10,
+    maxRedirects: (initialData?.config?.max_redirects as number) ?? 10,
     certificateId: (initialData?.config?.certificate_id as number) || 0,
   });
 
