@@ -298,4 +298,39 @@ func (s *Scheduler) cleanupExpiredTokens() {
 	} else if revokedResult.RowsAffected > 0 {
 		log.Printf("Cleaned up %d expired revoked-access-token entries", revokedResult.RowsAffected)
 	}
+
+	// MCP OAuth 2.1 codes, access tokens, refresh tokens, and stale unused DCR clients.
+	mcpCodesResult := s.db.Exec("DELETE FROM mcp_oauth_codes WHERE expires_at < NOW()")
+	if mcpCodesResult.Error != nil {
+		log.Printf("Failed to cleanup expired MCP OAuth codes: %v", mcpCodesResult.Error)
+	} else if mcpCodesResult.RowsAffected > 0 {
+		log.Printf("Cleaned up %d expired MCP OAuth codes", mcpCodesResult.RowsAffected)
+	}
+
+	mcpAccessResult := s.db.Exec("DELETE FROM mcp_oauth_access_tokens WHERE expires_at < NOW()")
+	if mcpAccessResult.Error != nil {
+		log.Printf("Failed to cleanup expired MCP OAuth access tokens: %v", mcpAccessResult.Error)
+	} else if mcpAccessResult.RowsAffected > 0 {
+		log.Printf("Cleaned up %d expired MCP OAuth access tokens", mcpAccessResult.RowsAffected)
+	}
+
+	mcpRefreshResult := s.db.Exec("DELETE FROM mcp_oauth_refresh_tokens WHERE expires_at < NOW()")
+	if mcpRefreshResult.Error != nil {
+		log.Printf("Failed to cleanup expired MCP OAuth refresh tokens: %v", mcpRefreshResult.Error)
+	} else if mcpRefreshResult.RowsAffected > 0 {
+		log.Printf("Cleaned up %d expired MCP OAuth refresh tokens", mcpRefreshResult.RowsAffected)
+	}
+
+	staleClientsResult := s.db.Exec(`
+		DELETE FROM mcp_oauth_clients c
+		WHERE c.created_at < NOW() - INTERVAL '30 days'
+		  AND NOT EXISTS (SELECT 1 FROM mcp_oauth_codes WHERE client_id = c.client_id)
+		  AND NOT EXISTS (SELECT 1 FROM mcp_oauth_access_tokens WHERE client_id = c.client_id)
+		  AND NOT EXISTS (SELECT 1 FROM mcp_oauth_refresh_tokens WHERE client_id = c.client_id)
+	`)
+	if staleClientsResult.Error != nil {
+		log.Printf("Failed to cleanup stale MCP OAuth clients: %v", staleClientsResult.Error)
+	} else if staleClientsResult.RowsAffected > 0 {
+		log.Printf("Cleaned up %d stale unused MCP OAuth clients", staleClientsResult.RowsAffected)
+	}
 }

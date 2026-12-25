@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { apiClient } from '@/lib/api';
-import { safeDecodeURIComponent } from '@/lib/utils';
+import { isSafeRedirectPath, safeDecodeURIComponent } from '@/lib/utils';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -28,6 +28,15 @@ export default function LoginContent() {
   } | null>(null);
 
   useEffect(() => {
+    const nextParam = searchParams.get('next');
+    if (isSafeRedirectPath(nextParam)) {
+      try {
+        sessionStorage.setItem('post_login_redirect', nextParam);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
     // Check if OAuth is enabled
     apiClient.getOAuthConfig().then(config => {
       setOauthEnabled(config.enabled);
@@ -76,6 +85,26 @@ export default function LoginContent() {
     }
   }, [searchParams]);
 
+  const consumePostLoginRedirect = (): string => {
+    const nextParam = searchParams.get('next');
+    let stored: string | null = null;
+    try {
+      stored = sessionStorage.getItem('post_login_redirect');
+      if (stored) {
+        sessionStorage.removeItem('post_login_redirect');
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    if (isSafeRedirectPath(nextParam)) {
+      return nextParam;
+    }
+    if (isSafeRedirectPath(stored)) {
+      return stored;
+    }
+    return '/monitors';
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -83,7 +112,7 @@ export default function LoginContent() {
 
     try {
       await apiClient.login({ username, password });
-      router.push('/monitors');
+      router.push(consumePostLoginRedirect());
     } catch (err: any) {
       setError(err.message || 'Login failed');
     } finally {
@@ -92,6 +121,14 @@ export default function LoginContent() {
   };
 
   const handleOAuthLogin = () => {
+    const nextParam = searchParams.get('next');
+    if (isSafeRedirectPath(nextParam)) {
+      try {
+        sessionStorage.setItem('post_login_redirect', nextParam);
+      } catch {
+        // Ignore storage errors
+      }
+    }
     window.location.href = apiClient.getOAuthAuthorizeUrl();
   };
 
@@ -107,7 +144,7 @@ export default function LoginContent() {
         linking_token: linkingData.token,
         password,
       });
-      router.push('/monitors');
+      router.push(consumePostLoginRedirect());
     } catch (err: any) {
       setError(err.message || 'Account linking failed');
     } finally {

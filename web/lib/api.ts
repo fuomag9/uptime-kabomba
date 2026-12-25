@@ -463,6 +463,29 @@ class ApiClient {
   getScreenshotUrl(monitorId: number, snapshotId: number, type: 'screenshot' | 'diff' | 'baseline'): string {
     return `${this.baseUrl}/api/monitors/${monitorId}/snapshots/${snapshotId}/${type}`;
   }
+
+  // MCP OAuth 2.1 endpoints
+  async getMCPOAuthAuthorizeInfo(params: URLSearchParams): Promise<MCPOAuthAuthorizeInfo> {
+    return this.request<MCPOAuthAuthorizeInfo>(`/api/mcp/oauth/authorize-info?${params.toString()}`);
+  }
+
+  async approveMCPOAuth(data: MCPOAuthApproveRequest): Promise<MCPOAuthApproveResponse> {
+    return this.request<MCPOAuthApproveResponse>('/api/mcp/oauth/approve', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getMCPOAuthGrants(): Promise<MCPOAuthGrant[]> {
+    const result = await this.request<MCPOAuthGrant[] | null>('/api/mcp/oauth/grants');
+    return result || [];
+  }
+
+  async revokeMCPOAuthGrant(clientId: string): Promise<void> {
+    return this.request<void>(`/api/mcp/oauth/grants/${encodeURIComponent(clientId)}`, {
+      method: 'DELETE',
+    });
+  }
 }
 
 // Monitor types
@@ -679,6 +702,46 @@ export interface PublicStatusPage {
   page: StatusPage;
   monitors: MonitorWithStatus[];
   incidents: Incident[];
+}
+
+export interface MCPOAuthAuthorizeInfo {
+  client_id: string;
+  client_name: string;
+  redirect_uri: string;
+  requested_scopes: string[];
+  available_scopes: string[];
+  resource: string;
+  state: string;
+  code_challenge: string;
+  code_challenge_method: string;
+  user: {
+    id: number;
+    username: string;
+    email?: string;
+  };
+}
+
+export interface MCPOAuthApproveRequest {
+  approve: boolean;
+  client_id: string;
+  redirect_uri: string;
+  scopes: string[];
+  resource: string;
+  state: string;
+  code_challenge: string;
+  code_challenge_method: string;
+}
+
+export interface MCPOAuthApproveResponse {
+  redirect_url: string;
+}
+
+export interface MCPOAuthGrant {
+  client_id: string;
+  client_name: string;
+  scopes: string[];
+  created_at: string;
+  last_used_at?: string;
 }
 
 export const apiClient = new ApiClient(API_BASE_URL);

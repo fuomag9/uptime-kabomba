@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { apiClient } from '@/lib/api';
-import { safeDecodeURIComponent } from '@/lib/utils';
+import { isSafeRedirectPath, safeDecodeURIComponent } from '@/lib/utils';
 
 export default function OAuthCallbackContent() {
   const router = useRouter();
@@ -47,7 +47,19 @@ export default function OAuthCallbackContent() {
 
         // Handle different response actions
         if (data.action === 'login' || data.action === 'register') {
-          router.push('/monitors');
+          let target = '/monitors';
+          try {
+            const stored = sessionStorage.getItem('post_login_redirect');
+            if (stored) {
+              sessionStorage.removeItem('post_login_redirect');
+              if (isSafeRedirectPath(stored)) {
+                target = stored;
+              }
+            }
+          } catch {
+            // Ignore storage errors
+          }
+          router.push(target);
         } else if (data.action === 'link_required') {
           // Pass linking_token via sessionStorage instead of URL query params so it
           // never leaks into browser history, Referer headers, or server access logs.

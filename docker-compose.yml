@@ -44,6 +44,8 @@ services:
       - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}
       - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET}
       - OAUTH_SCOPES=${OAUTH_SCOPES:-openid,profile,email}
+      # Built-in OAuth 2.1 MCP server (/mcp)
+      - MCP_ENABLED=${MCP_ENABLED:-true}
       # Set to true to allow monitoring private IP addresses (192.168.x.x, 10.x.x.x, etc.)
       # WARNING: Only enable this if you trust all users, as it bypasses SSRF protection
       - ALLOW_PRIVATE_IPS=${ALLOW_PRIVATE_IPS:-false}

@@ -144,7 +144,8 @@ bun run start
 | `POSTGRES_SSLMODE` | `disable` | Postgres SSL mode |
 | `PORT` | `8080` | Backend internal port (not exposed to host) |
 | `JWT_SECRET` | *required* | Secret key for JWT tokens |
-| `APP_URL` | *(optional)* | Base URL for deriving CORS origins and OAuth redirect |
+| `APP_URL` | *(optional)* | Base URL for deriving CORS origins, OAuth redirect, and MCP issuer |
+| `MCP_ENABLED` | `true` | Enable the built-in OAuth 2.1 MCP server at `/mcp` |
 | `METRICS_TOKEN` | *required* | Token required to access `/metrics` |
 | `HEALTH_TOKEN` | *required* | Token required to access `/health` |
 
@@ -272,6 +273,21 @@ GET /api/badge/{id}/uptime?period=30d
 # Ping badge
 GET /api/badge/{id}/ping
 ```
+
+### MCP Server (OAuth 2.1)
+
+Uptime Kabomba exposes a built-in Streamable HTTP Model Context Protocol (MCP) server at `/mcp`, secured by a built-in OAuth 2.1 authorization server:
+
+- **Protected Resource Metadata (RFC 9728)**: `GET /.well-known/oauth-protected-resource`
+- **Authorization Server Metadata (RFC 8414)**: `GET /.well-known/oauth-authorization-server`
+- **Dynamic Client Registration (RFC 7591)**: `POST /oauth/register`
+- **Authorization & Consent UI**: `GET /oauth/authorize` (PKCE S256 required)
+- **Token & Refresh Rotation**: `POST /oauth/token`
+- **Token Revocation (RFC 7009)**: `POST /oauth/revoke`
+- **Scopes**: `mcp:read` (inspect monitors, heartbeats, uptime, notifications, status pages, incidents) and `mcp:write` (create/update/pause/delete/test)
+- **Client Management**: View and revoke authorized MCP clients in **Settings → MCP Server & Connected Clients**.
+
+Set `MCP_ENABLED=false` to disable the MCP and OAuth 2.1 server endpoints.
 
 ## Monitor Types
 

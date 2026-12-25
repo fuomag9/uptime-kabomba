@@ -15,22 +15,8 @@ import (
 	"github.com/fuomag9/uptime-kabomba/internal/monitor"
 )
 
-// minMonitorInterval is the lowest check interval (in seconds) allowed for
-// most monitor types - low enough for responsive monitoring, high enough
-// that a single account can't turn the executor into a tight-loop network
-// scanner or DoS amplifier.
-const minMonitorInterval = 10
-
-// minPageChangeInterval is stricter: a page_change check holds a Chrome pool
-// slot for the whole navigate+render+diff cycle, so a low interval starves
-// the small, process-global pool for every other page_change monitor.
-const minPageChangeInterval = 60
-
 func minimumIntervalFor(monitorType string) int {
-	if monitorType == "page_change" {
-		return minPageChangeInterval
-	}
-	return minMonitorInterval
+	return monitor.MinIntervalFor(monitorType)
 }
 
 // MonitorExecutor interface for monitor execution

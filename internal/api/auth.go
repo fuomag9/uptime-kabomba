@@ -26,6 +26,12 @@ type contextKey string
 
 const userContextKey contextKey = "user"
 
+// UserFromContext returns the authenticated user stored by AuthMiddleware.
+func UserFromContext(ctx context.Context) (*models.User, bool) {
+	user, ok := ctx.Value(userContextKey).(*models.User)
+	return user, ok && user != nil
+}
+
 // LoginRequest represents login credentials
 type LoginRequest struct {
 	Username string `json:"username"`

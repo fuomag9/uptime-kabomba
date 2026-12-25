@@ -91,6 +91,25 @@ const (
 	StatusMaintenance = 3
 )
 
+// MinMonitorInterval is the lowest check interval (in seconds) allowed for
+// most monitor types - low enough for responsive monitoring, high enough
+// that a single account can't turn the executor into a tight-loop network
+// scanner or DoS amplifier.
+const MinMonitorInterval = 10
+
+// MinPageChangeInterval is stricter: a page_change check holds a Chrome pool
+// slot for the whole navigate+render+diff cycle, so a low interval starves
+// the small, process-global pool for every other page_change monitor.
+const MinPageChangeInterval = 60
+
+// MinIntervalFor returns the minimum allowed check interval in seconds for monitorType.
+func MinIntervalFor(monitorType string) int {
+	if monitorType == "page_change" {
+		return MinPageChangeInterval
+	}
+	return MinMonitorInterval
+}
+
 // MonitorRegistry holds all registered monitor types
 var monitorTypes = make(map[string]MonitorType)
 

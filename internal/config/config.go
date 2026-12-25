@@ -18,6 +18,8 @@ type Config struct {
 	Database               DatabaseConfig
 	JWTSecret              string
 	Environment            string
+	AppURL                 string
+	MCPEnabled             bool
 	CORSOrigins            []string
 	OAuth                  *OAuthConfig
 	AllowPrivateIPs        bool
@@ -65,6 +67,8 @@ func Load() *Config {
 		},
 		JWTSecret:              jwtSecret,
 		Environment:            env,
+		AppURL:                 loadAppURL(),
+		MCPEnabled:             getEnvBool("MCP_ENABLED", true),
 		CORSOrigins:            loadCORSOrigins(env),
 		OAuth:                  oauthConfig,
 		AllowPrivateIPs:        getEnvBool("ALLOW_PRIVATE_IPS", false),
@@ -277,6 +281,13 @@ func getAppURL() string {
 		return ""
 	}
 	return strings.TrimRight(appURL, "/")
+}
+
+func loadAppURL() string {
+	if appURL := getAppURL(); appURL != "" {
+		return appURL
+	}
+	return "http://localhost:3000"
 }
 
 func loadOAuthConfig() *OAuthConfig {

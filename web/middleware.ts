@@ -46,8 +46,8 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    // Skip static assets and image optimization - CSP only matters for
-    // documents/scripts the browser executes.
-    "/((?!_next/static|_next/image|favicon.ico|icon.svg).*)",
+    // Skip static assets, image optimization, and non-HTML MCP/OAuth protocol endpoints -
+    // CSP only matters for documents/scripts the browser executes (/oauth/authorize stays covered).
+    "/((?!_next/static|_next/image|favicon.ico|icon.svg|mcp$|\\.well-known/|oauth/register$|oauth/token$|oauth/revoke$).*)",
   ],
 };

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from 'react';
-import { apiClient, User, OAuthConfig, UserSettings } from '@/lib/api';
+import { apiClient, User, OAuthConfig, UserSettings, MCPOAuthGrant } from '@/lib/api';
 import {
   Card,
   CardHeader,
@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
-import { LinkIcon, Loader2 } from 'lucide-react';
+import { LinkIcon, Loader2, Copy, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 
 export default function SettingsPage() {
@@ -28,18 +28,24 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
+  const [mcpGrants, setMcpGrants] = useState<MCPOAuthGrant[]>([]);
+  const [revokingClientId, setRevokingClientId] = useState<string | null>(null);
+  const [mcpEndpointUrl, setMcpEndpointUrl] = useState('/mcp');
 
   useEffect(() => {
+    setMcpEndpointUrl(`${window.location.origin}/mcp`);
     const loadData = async () => {
       try {
-        const [currentUser, config, settings] = await Promise.all([
+        const [currentUser, config, settings, grants] = await Promise.all([
           apiClient.getCurrentUser(),
           apiClient.getOAuthConfig().catch(() => ({ enabled: false })),
           apiClient.getUserSettings(),
+          apiClient.getMCPOAuthGrants().catch(() => []),
         ]);
         setUser(currentUser);
         setOauthConfig(config);
         setRetentionSettings(settings);
+        setMcpGrants(grants);
       } catch (err) {
         console.error('Failed to load settings data:', err);
       } finally {
@@ -49,6 +55,29 @@ export default function SettingsPage() {
 
     loadData();
   }, []);
+
+  const handleCopyMcpUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(mcpEndpointUrl);
+      toast.success('MCP endpoint URL copied!');
+    } catch {
+      toast.error('Failed to copy MCP endpoint URL');
+    }
+  };
+
+  const handleRevokeMcpGrant = async (clientId: string) => {
+    setRevokingClientId(clientId);
+    try {
+      await apiClient.revokeMCPOAuthGrant(clientId);
+      setMcpGrants((prev) => prev.filter((g) => g.client_id !== clientId));
+      toast.success('MCP client access revoked');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to revoke access';
+      toast.error(message);
+    } finally {
+      setRevokingClientId(null);
+    }
+  };
 
   const handleSaveRetention = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -243,6 +272,82 @@ export default function SettingsPage() {
             )}
           </Card>
         )}
+
+        <Separator />
+
+        <Card>
+          <CardHeader>
+            <CardTitle>MCP Server & Connected Clients</CardTitle>
+            <CardDescription>
+              Connect AI assistants and MCP clients using OAuth 2.1 (PKCE + Dynamic Client Registration).
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <div className="space-y-2">
+              <Label htmlFor="mcp-endpoint-url">MCP Endpoint URL</Label>
+              <div className="flex items-center gap-2 max-w-lg">
+                <Input
+                  id="mcp-endpoint-url"
+                  value={mcpEndpointUrl}
+                  readOnly
+                  className="font-mono text-xs"
+                />
+                <Button type="button" variant="outline" size="icon" onClick={handleCopyMcpUrl} title="Copy URL">
+                  <Copy className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <Label>Authorized Clients</Label>
+              {mcpGrants.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  No MCP clients are currently authorized.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {mcpGrants.map((grant) => (
+                    <div
+                      key={grant.client_id}
+                      className="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-sm">{grant.client_name}</span>
+                          {grant.scopes.map((scope) => (
+                            <Badge key={scope} variant="secondary" className="font-mono text-xs">
+                              {scope}
+                            </Badge>
+                          ))}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Authorized {new Date(grant.created_at).toLocaleString()}
+                          {grant.last_used_at
+                            ? ` · Last used ${new Date(grant.last_used_at).toLocaleString()}`
+                            : ' · Never used'}
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={revokingClientId === grant.client_id}
+                        onClick={() => handleRevokeMcpGrant(grant.client_id)}
+                      >
+                        {revokingClientId === grant.client_id ? (
+                          <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="mr-2 h-3.5 w-3.5" />
+                        )}
+                        Revoke
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </CardContent>
+        </Card>
 
         <Separator />
 

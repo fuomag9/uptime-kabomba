@@ -17,3 +17,15 @@ export function safeDecodeURIComponent(value: string | null): string {
     return value;
   }
 }
+
+// isSafeRedirectPath ensures post-login redirect targets are same-origin relative
+// paths and cannot be abused as open redirects (e.g. //evil.com or /\evil.com).
+export function isSafeRedirectPath(path: string | null): path is string {
+  if (typeof path !== "string") return false;
+  return (
+    path.startsWith("/") &&
+    !path.startsWith("//") &&
+    !path.startsWith("/\\") &&
+    !/[\r\n]/.test(path)
+  );
+}

@@ -14,7 +14,7 @@ const nextConfig: NextConfig = {
   experimental: {
     optimizePackageImports: ["lucide-react", "recharts"],
   },
-  // Proxy API requests to backend (only accessible via frontend)
+  // Proxy API and MCP/OAuth 2.1 protocol requests to backend (only accessible via frontend)
   async rewrites() {
     return [
       {
@@ -28,6 +28,34 @@ const nextConfig: NextConfig = {
       {
         source: "/health",
         destination: `${INTERNAL_API_URL}/health`,
+      },
+      {
+        source: "/mcp",
+        destination: `${INTERNAL_API_URL}/mcp`,
+      },
+      {
+        source: "/.well-known/oauth-protected-resource",
+        destination: `${INTERNAL_API_URL}/.well-known/oauth-protected-resource`,
+      },
+      {
+        source: "/.well-known/oauth-protected-resource/:path*",
+        destination: `${INTERNAL_API_URL}/.well-known/oauth-protected-resource/:path*`,
+      },
+      {
+        source: "/.well-known/oauth-authorization-server",
+        destination: `${INTERNAL_API_URL}/.well-known/oauth-authorization-server`,
+      },
+      {
+        source: "/oauth/register",
+        destination: `${INTERNAL_API_URL}/oauth/register`,
+      },
+      {
+        source: "/oauth/token",
+        destination: `${INTERNAL_API_URL}/oauth/token`,
+      },
+      {
+        source: "/oauth/revoke",
+        destination: `${INTERNAL_API_URL}/oauth/revoke`,
       },
     ];
   },
