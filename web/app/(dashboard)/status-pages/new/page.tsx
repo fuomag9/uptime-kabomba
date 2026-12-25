@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { apiClient, Monitor } from '@/lib/api';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -11,6 +12,8 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Separator } from '@/components/ui/separator';
+import { ChevronLeft } from 'lucide-react';
+import { toast } from 'sonner';
 
 export default function NewStatusPagePage() {
   const router = useRouter();
@@ -81,6 +84,7 @@ export default function NewStatusPagePage() {
       };
 
       await apiClient.createStatusPage(data);
+      toast.success('Status page created');
       router.push('/status-pages');
     } catch (err: any) {
       console.error('Failed to create status page:', err);
@@ -93,8 +97,17 @@ export default function NewStatusPagePage() {
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl font-bold">Create Status Page</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
+        <div className="flex items-center gap-2">
+          <Link
+            href="/status-pages"
+            className="text-muted-foreground hover:text-foreground transition-colors"
+            aria-label="Back to status pages"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </Link>
+          <h1 className="text-2xl font-bold">Create Status Page</h1>
+        </div>
+        <p className="mt-1 ml-7 text-sm text-muted-foreground">
           Create a public status page to display your monitor statuses
         </p>
       </div>
@@ -159,10 +172,11 @@ export default function NewStatusPagePage() {
                   monitors.map((monitor) => (
                     <div key={monitor.id} className="flex items-center gap-2">
                       <Checkbox
+                        id={`monitor-${monitor.id}`}
                         checked={selectedMonitorIds.includes(monitor.id)}
                         onCheckedChange={() => toggleMonitor(monitor.id)}
                       />
-                      <Label className="cursor-pointer font-normal">
+                      <Label htmlFor={`monitor-${monitor.id}`} className="cursor-pointer font-normal">
                         {monitor.name}
                         <span className="ml-2 text-xs text-muted-foreground">({monitor.type})</span>
                       </Label>
@@ -218,18 +232,24 @@ export default function NewStatusPagePage() {
             <div className="space-y-3">
               <div className="flex items-center gap-2">
                 <Checkbox
+                  id="status-page-published"
                   checked={published}
                   onCheckedChange={(checked) => setPublished(checked as boolean)}
                 />
-                <Label className="cursor-pointer font-normal">Publish status page</Label>
+                <Label htmlFor="status-page-published" className="cursor-pointer font-normal">
+                  Publish status page
+                </Label>
               </div>
 
               <div className="flex items-center gap-2">
                 <Checkbox
+                  id="status-page-powered-by"
                   checked={showPoweredBy}
                   onCheckedChange={(checked) => setShowPoweredBy(checked as boolean)}
                 />
-                <Label className="cursor-pointer font-normal">Show &quot;Powered by Uptime Kabomba&quot; footer</Label>
+                <Label htmlFor="status-page-powered-by" className="cursor-pointer font-normal">
+                  Show &quot;Powered by Uptime Kabomba&quot; footer
+                </Label>
               </div>
             </div>
 

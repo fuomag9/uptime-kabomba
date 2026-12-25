@@ -29,7 +29,7 @@ export default async function RootLayout({
     <html lang="en" suppressHydrationWarning className={cn("font-sans", geist.variable)}>
       <body className={inter.className}>
         <Providers>{children}</Providers>
-        <Toaster />
+        <Toaster richColors position="bottom-right" />
       </body>
     </html>
   );

@@ -60,6 +60,7 @@ export default function DashboardLayout({
   }
 
   const navLinks = [
+    { href: '/monitors', label: 'Monitors', isActive: pathname === '/monitors' || pathname.startsWith('/monitors/') },
     { href: '/notifications', label: 'Notifications', isActive: pathname === '/notifications' },
     { href: '/certificates', label: 'Certificates', isActive: pathname === '/certificates' },
     { href: '/status-pages', label: 'Status Pages', isActive: pathname === '/status-pages' || pathname.startsWith('/status-pages/') },
@@ -81,14 +82,38 @@ export default function DashboardLayout({
                 <Menu className="h-6 w-6" />
                 <span className="sr-only">Open sidebar</span>
               </Button>
-              <h1 className="text-xl font-bold text-foreground">
+              <Link
+                href="/monitors"
+                className="text-xl font-bold text-foreground hover:opacity-80 transition-opacity"
+              >
                 Uptime Kabomba
-              </h1>
-              {connected && (
-                <div className="ml-4 items-center hidden sm:flex" title="Real-time updates active">
-                  <div className="h-2 w-2 rounded-full bg-green-500" />
-                </div>
-              )}
+              </Link>
+              <div
+                className={cn(
+                  "ml-3 hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium",
+                  connected
+                    ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                )}
+                title={
+                  connected
+                    ? "Real-time WebSocket updates active"
+                    : "Real-time WebSocket disconnected — falling back to periodic refresh"
+                }
+              >
+                <span className="relative flex h-2 w-2">
+                  {connected && (
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-60" />
+                  )}
+                  <span
+                    className={cn(
+                      "relative inline-flex h-2 w-2 rounded-full",
+                      connected ? "bg-green-500" : "bg-amber-500"
+                    )}
+                  />
+                </span>
+                {connected ? 'Live' : 'Offline'}
+              </div>
             </div>
             <div className="flex items-center space-x-4">
               <nav className="hidden md:flex items-center space-x-4">

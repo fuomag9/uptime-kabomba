@@ -30,6 +30,7 @@ export default function NotificationsPage() {
   const [showForm, setShowForm] = useState(false);
   const [editingNotification, setEditingNotification] = useState<Notification | null>(null);
   const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [testingId, setTestingId] = useState<number | null>(null);
 
   useEffect(() => {
     loadData();
@@ -60,6 +61,7 @@ export default function NotificationsPage() {
     try {
       await apiClient.deleteNotification(id);
       setNotifications((notifications || []).filter((n) => n.id !== id));
+      toast.success('Notification deleted');
     } catch (err: any) {
       console.error('Failed to delete notification:', err);
       toast.error('Failed to delete notification: ' + (err.message || 'Unknown error'));
@@ -78,12 +80,15 @@ export default function NotificationsPage() {
   }
 
   async function handleTest(id: number) {
+    setTestingId(id);
     try {
       const result = await apiClient.testNotification(id);
       toast.success(result.message);
     } catch (err: any) {
       console.error('Failed to test notification:', err);
       toast.error('Failed to test notification: ' + (err.message || 'Unknown error'));
+    } finally {
+      setTestingId(null);
     }
   }
 
@@ -103,8 +108,10 @@ export default function NotificationsPage() {
   }
 
   function handleFormSuccess() {
+    const wasEditing = editingNotification !== null;
     setShowForm(false);
     setEditingNotification(null);
+    toast.success(wasEditing ? 'Notification updated' : 'Notification created');
     loadData();
   }
 
@@ -177,6 +184,7 @@ export default function NotificationsPage() {
           onEdit={handleEdit}
           onDelete={handleDeleteRequest}
           onTest={handleTest}
+          testingId={testingId}
         />
       )}
 

@@ -9,6 +9,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ChevronLeft } from 'lucide-react';
+import { toast } from 'sonner';
 
 export default function EditMonitorPage() {
   const params = useParams();
@@ -37,6 +38,7 @@ export default function EditMonitorPage() {
       }
     },
     onSuccess: () => {
+      toast.success('Monitor updated');
       queryClient.invalidateQueries({ queryKey: ['monitor', monitorId] });
       queryClient.invalidateQueries({ queryKey: ['monitors'] });
       router.push(`/monitors/${monitorId}`);

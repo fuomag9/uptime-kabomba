@@ -97,9 +97,11 @@ export default function CertificatesPage() {
         const req: UpdateCertificateRequest = { name, cert_pem: certPem, ca_pem: caPem };
         if (keyPem) req.key_pem = keyPem;
         await apiClient.updateCertificate(editing.id, req);
+        toast.success('Certificate updated');
       } else {
         const req: CreateCertificateRequest = { name, cert_pem: certPem, key_pem: keyPem, ca_pem: caPem };
         await apiClient.createCertificate(req);
+        toast.success('Certificate added');
       }
       setShowForm(false);
       await load();
@@ -114,6 +116,7 @@ export default function CertificatesPage() {
     try {
       await apiClient.deleteCertificate(id);
       setCerts(certs.filter((c) => c.id !== id));
+      toast.success('Certificate deleted');
     } catch (err: any) {
       toast.error('Failed to delete: ' + (err.message || 'Unknown error'));
     }
@@ -168,6 +171,7 @@ export default function CertificatesPage() {
         ca_pem: parsed.caPem,
       };
       await apiClient.createCertificate(req);
+      toast.success('Certificate imported');
       setShowImport(false);
       await load();
     } catch (err: any) {
@@ -350,8 +354,16 @@ export default function CertificatesPage() {
 
       {certs.length === 0 && !showForm && !showImport ? (
         <Card>
-          <CardContent className="py-12 text-center">
+          <CardContent className="py-12 text-center space-y-4">
             <p className="text-muted-foreground">No certificates yet. Add one to use mTLS with HTTP monitors.</p>
+            <div className="flex justify-center gap-3">
+              <Button variant="outline" onClick={openImport}>
+                Import .p12
+              </Button>
+              <Button onClick={openCreate}>
+                Add Certificate
+              </Button>
+            </div>
           </CardContent>
         </Card>
       ) : (

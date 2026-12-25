@@ -20,6 +20,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { toast } from 'sonner';
+import { Check, Copy, ExternalLink } from 'lucide-react';
 
 export default function StatusPagesPage() {
   const router = useRouter();
@@ -27,6 +28,7 @@ export default function StatusPagesPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   useEffect(() => {
     loadStatusPages();
@@ -49,10 +51,23 @@ export default function StatusPagesPage() {
     }
   }
 
+  async function handleCopyUrl(page: StatusPage) {
+    try {
+      const url = `${window.location.origin}/status/${page.slug}`;
+      await navigator.clipboard.writeText(url);
+      setCopiedId(page.id);
+      toast.success('Status page URL copied');
+      setTimeout(() => setCopiedId((prev) => (prev === page.id ? null : prev)), 2000);
+    } catch {
+      toast.error('Failed to copy URL');
+    }
+  }
+
   async function handleDelete(id: number) {
     try {
       await apiClient.deleteStatusPage(id);
       setStatusPages((statusPages || []).filter((p) => p.id !== id));
+      toast.success('Status page deleted');
     } catch (err: any) {
       console.error('Failed to delete status page:', err);
       toast.error('Failed to delete status page: ' + (err.message || 'Unknown error'));
@@ -153,14 +168,34 @@ export default function StatusPagesPage() {
                         Slug: <span className="font-mono text-foreground text-xs break-all">{page.slug}</span>
                       </span>
                       {page.published && (
-                        <a
-                          href={`/status/${page.slug}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-primary hover:underline"
-                        >
-                          View public page &rarr;
-                        </a>
+                        <div className="flex items-center gap-3">
+                          <a
+                            href={`/status/${page.slug}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-primary hover:underline"
+                          >
+                            View public page
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyUrl(page)}
+                            className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground transition-colors"
+                          >
+                            {copiedId === page.id ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-green-600" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" />
+                                Copy URL
+                              </>
+                            )}
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>

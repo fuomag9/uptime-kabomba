@@ -2,12 +2,14 @@ import { Notification } from '@/lib/api';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Loader2 } from 'lucide-react';
 
 interface NotificationListProps {
   notifications: Notification[];
   onEdit: (notification: Notification) => void;
   onDelete: (id: number) => void;
   onTest: (id: number) => void;
+  testingId?: number | null;
 }
 
 export default function NotificationList({
@@ -15,6 +17,7 @@ export default function NotificationList({
   onEdit,
   onDelete,
   onTest,
+  testingId = null,
 }: NotificationListProps) {
   return (
     <div className="grid gap-4">
@@ -51,8 +54,16 @@ export default function NotificationList({
                   variant="outline"
                   size="sm"
                   onClick={() => onTest(notification.id)}
+                  disabled={testingId === notification.id}
                 >
-                  Test
+                  {testingId === notification.id ? (
+                    <>
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      Testing...
+                    </>
+                  ) : (
+                    'Test'
+                  )}
                 </Button>
                 <Button
                   variant="outline"

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams } from 'next/navigation';
 import { apiClient, MonitorWithStatus, PublicStatusPage, Heartbeat } from '@/lib/api';
 import HeartbeatChart from '@/components/monitors/HeartbeatChart';
@@ -15,6 +15,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Moon, RefreshCw, Sun } from 'lucide-react';
 
 export default function PublicStatusPageComponent() {
   const params = useParams();
@@ -22,25 +23,29 @@ export default function PublicStatusPageComponent() {
 
   const [data, setData] = useState<PublicStatusPage | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [password, setPassword] = useState('');
   const [unlockedPassword, setUnlockedPassword] = useState<string | undefined>(undefined);
   const [showPasswordPrompt, setShowPasswordPrompt] = useState(false);
+  const [themeOverride, setThemeOverride] = useState<'light' | 'dark' | null>(null);
   const [selectedMonitor, setSelectedMonitor] = useState<MonitorWithStatus | null>(null);
   const [chartHeartbeats, setChartHeartbeats] = useState<Record<number, Heartbeat[]>>({});
   const [loadingChart, setLoadingChart] = useState(false);
 
-  useEffect(() => {
-    loadStatusPage();
-  }, [slug]);
-
-  async function loadStatusPage(pwd?: string) {
+  const loadStatusPage = useCallback(async (pwd?: string, silent = false) => {
     try {
-      setLoading(true);
+      if (silent) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
       setError(null);
       const statusPage = await apiClient.getPublicStatusPage(slug, pwd);
       setData(statusPage);
       setUnlockedPassword(pwd);
+      setLastUpdated(new Date());
       setShowPasswordPrompt(false);
     } catch (err: any) {
       console.error('Failed to load status page:', err);
@@ -51,13 +56,27 @@ export default function PublicStatusPageComponent() {
         } else {
           setError('This status page is password protected');
         }
-      } else {
+      } else if (!silent) {
         setError(err.message || 'Failed to load status page');
       }
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
-  }
+  }, [slug]);
+
+  useEffect(() => {
+    loadStatusPage();
+  }, [loadStatusPage]);
+
+  // Auto-refresh every 60 seconds when unlocked
+  useEffect(() => {
+    if (!data || showPasswordPrompt) return;
+    const timer = setInterval(() => {
+      loadStatusPage(unlockedPassword, true);
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [data, showPasswordPrompt, unlockedPassword, loadStatusPage]);
 
   function handlePasswordSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -78,19 +97,27 @@ export default function PublicStatusPageComponent() {
       case 1: return 'Operational';
       case 0: return 'Down';
       case 3: return 'Maintenance';
+      case 2: return 'Pending';
       default: return 'Unknown';
     }
   }
 
   function getOverallStatus() {
-    if (!data?.monitors.length) return { text: 'No monitors', color: 'text-gray-600' };
+    if (!data?.monitors.length) return { text: 'No monitors', color: 'text-gray-500' };
 
-    const hasDown = data.monitors.some(m => m.last_heartbeat?.status === 0);
+    const downCount = data.monitors.filter(m => m.last_heartbeat?.status === 0).length;
     const hasMaintenance = data.monitors.some(m => m.last_heartbeat?.status === 3);
 
-    if (hasDown) return { text: 'Partial Outage', color: 'text-red-600' };
-    if (hasMaintenance) return { text: 'Under Maintenance', color: 'text-yellow-600' };
-    return { text: 'All Systems Operational', color: 'text-green-600' };
+    if (downCount === data.monitors.length) {
+      return { text: 'Major Outage', color: 'text-red-600 dark:text-red-400' };
+    }
+    if (downCount > 0) {
+      return { text: 'Partial Outage', color: 'text-red-600 dark:text-red-400' };
+    }
+    if (hasMaintenance) {
+      return { text: 'Under Maintenance', color: 'text-yellow-600 dark:text-yellow-400' };
+    }
+    return { text: 'All Systems Operational', color: 'text-green-600 dark:text-green-400' };
   }
 
   function getIncidentStyle(style: string) {
@@ -113,10 +140,19 @@ export default function PublicStatusPageComponent() {
     }
   }
 
-  function formatHistoryLabel(start: string, intervalSeconds: number) {
+  function calculateHistoryUptime(monitor: MonitorWithStatus): number | null {
+    if (!monitor.history || monitor.history.length === 0) return null;
+    const known = monitor.history.filter(b => b.status === 0 || b.status === 1);
+    if (known.length === 0) return null;
+    const up = known.filter(b => b.status === 1).length;
+    return (up / known.length) * 100;
+  }
+
+  function formatHistoryLabel(start: string, intervalSeconds: number, status: number) {
     const startDate = new Date(start);
     const endDate = new Date(startDate.getTime() + intervalSeconds * 1000);
-    return `${startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} - ${endDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    const timeRange = `${startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} - ${endDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    return `${getStatusText(status)} · ${timeRange}`;
   }
 
   function handleMonitorClick(monitor: MonitorWithStatus) {
@@ -178,7 +214,8 @@ export default function PublicStatusPageComponent() {
     );
   }
 
-  const isDark = data?.page.theme === 'dark';
+  const effectiveTheme = themeOverride ?? (data?.page.theme === 'dark' ? 'dark' : 'light');
+  const isDark = effectiveTheme === 'dark';
   const bgClass = isDark ? 'bg-gray-900' : 'bg-gray-50';
   const textClass = isDark ? 'text-white' : 'text-gray-900';
   const mutedTextClass = isDark ? 'text-gray-400' : 'text-gray-600';
@@ -190,14 +227,40 @@ export default function PublicStatusPageComponent() {
 
   // NOTE: This page uses custom CSS injection for status page theming.
   // The dangerouslySetInnerHTML usage is intentional and matches the original implementation
-  // for admin-controlled custom CSS on status pages.
+  // for admin-controlled custom CSS on status pages (sanitized server-side).
   const customCssContent = data?.page.custom_css || '';
 
   return (
-    <div className={`min-h-screen ${bgClass} ${textClass}`}>
+    <div className={`min-h-screen ${bgClass} ${textClass} transition-colors`}>
       {data?.page.custom_css && (
         <style dangerouslySetInnerHTML={{ __html: customCssContent }} />
       )}
+
+      <div className="absolute top-4 right-4 z-10 flex items-center gap-1">
+        {data && (
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => loadStatusPage(unlockedPassword, true)}
+            disabled={refreshing}
+            title="Refresh status"
+            aria-label="Refresh status"
+            className={isDark ? 'text-gray-300 hover:bg-gray-800 hover:text-white' : 'text-gray-700 hover:bg-gray-200'}
+          >
+            <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setThemeOverride(isDark ? 'light' : 'dark')}
+          title="Toggle theme"
+          aria-label="Toggle theme"
+          className={isDark ? 'text-gray-300 hover:bg-gray-800 hover:text-white' : 'text-gray-700 hover:bg-gray-200'}
+        >
+          {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+        </Button>
+      </div>
 
       <div className="max-w-4xl mx-auto px-4 py-8">
         <div className="text-center mb-12">
@@ -282,37 +345,41 @@ export default function PublicStatusPageComponent() {
               const status = monitor.last_heartbeat?.status ?? 2;
               const statusColor = getStatusColor(status);
               const statusText = getStatusText(status);
+              const uptime1h = calculateHistoryUptime(monitor);
 
               return (
                 <div
                   key={monitor.id}
                   className={`${cardBgClass} border ${borderClass} rounded-lg p-4 hover:shadow-md transition-shadow`}
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-3 flex-1">
-                      <div className={`w-3 h-3 rounded-full ${statusColor}`} />
-                      <div>
-                        <h3 className="font-semibold">{monitor.name}</h3>
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-3 flex-1 min-w-0">
+                      <div className={`w-3 h-3 rounded-full flex-shrink-0 ${statusColor}`} />
+                      <div className="min-w-0">
+                        <h3 className="font-semibold truncate">{monitor.name}</h3>
                         <p className={`text-sm ${mutedTextClass}`}>{monitor.type}</p>
                       </div>
                     </div>
-                    <div className="text-right">
+                    <div className="text-right flex-shrink-0">
                       <div className="font-medium">{statusText}</div>
-                      {monitor.last_heartbeat && (
-                        <div className={`text-sm ${mutedTextClass}`}>
-                          {monitor.last_heartbeat.ping}ms
-                        </div>
-                      )}
+                      <div className={`text-xs ${mutedTextClass} tabular-nums`}>
+                        {uptime1h !== null ? `${uptime1h.toFixed(1)}% (1h)` : ''}
+                        {uptime1h !== null && monitor.last_heartbeat ? ' · ' : ''}
+                        {monitor.last_heartbeat ? `${monitor.last_heartbeat.ping}ms` : ''}
+                      </div>
                     </div>
                   </div>
                   {monitor.last_heartbeat?.message && status === 0 && (
-                    <div className="mt-2 text-sm text-red-600">
+                    <div className="mt-2 text-sm text-red-500">
                       {monitor.last_heartbeat.message}
                     </div>
                   )}
                   {monitor.history && monitor.history.length > 0 && (
                     <div className="mt-4">
-                      <div className={`text-xs ${mutedTextClass} mb-2`}>Last hour</div>
+                      <div className={`flex items-center justify-between text-xs ${mutedTextClass} mb-2`}>
+                        <span>Last hour</span>
+                        <span>Click bar timeline for chart</span>
+                      </div>
                       <div
                         role="button"
                         tabIndex={0}
@@ -332,7 +399,7 @@ export default function PublicStatusPageComponent() {
                               <div
                                 key={`${monitor.id}-${index}`}
                                 className={`min-w-[3px] flex-1 h-12 rounded-sm ${getHistoryColor(bucket.status)}`}
-                                title={formatHistoryLabel(bucket.start, intervalSeconds)}
+                                title={formatHistoryLabel(bucket.start, intervalSeconds, bucket.status)}
                               />
                             );
                           })}
@@ -352,9 +419,9 @@ export default function PublicStatusPageComponent() {
           </div>
         )}
 
-        {data && (
+        {lastUpdated && (
           <div className={`mt-4 text-center text-xs ${mutedTextClass}`}>
-            Last updated: {new Date().toLocaleString()}
+            Last updated: {lastUpdated.toLocaleString()} · Auto-refreshes every 60s
           </div>
         )}
       </div>

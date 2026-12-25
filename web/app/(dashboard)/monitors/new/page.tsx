@@ -6,6 +6,7 @@ import { apiClient, CreateMonitorRequest } from '@/lib/api';
 import MonitorForm from '@/components/monitors/MonitorForm';
 import { Card, CardContent } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { toast } from 'sonner';
 
 export default function NewMonitorPage() {
   const router = useRouter();
@@ -24,9 +25,10 @@ export default function NewMonitorPage() {
       }
       return createdMonitor;
     },
-    onSuccess: () => {
+    onSuccess: (createdMonitor) => {
+      toast.success('Monitor created');
       queryClient.invalidateQueries({ queryKey: ['monitors'] });
-      router.push('/monitors');
+      router.push(`/monitors/${createdMonitor.id}`);
     },
   });
 

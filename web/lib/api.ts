@@ -238,6 +238,22 @@ class ApiClient {
     );
   }
 
+  async getMonitorUptime(
+    monitorId: number,
+    period: '24h' | '7d' | '30d' | '90d' = '24h'
+  ): Promise<UptimeStats> {
+    return this.request<UptimeStats>(`/api/monitors/${monitorId}/uptime?period=${period}`);
+  }
+
+  async getAllMonitorsUptime(
+    period: '24h' | '7d' | '30d' | '90d' = '24h'
+  ): Promise<Record<number, UptimeStats>> {
+    const result = await this.request<Record<number, UptimeStats> | null>(
+      `/api/monitors/uptime/all?period=${period}`
+    );
+    return result || {};
+  }
+
   async getHeartbeats(
     monitorId: number,
     options?: {
@@ -526,6 +542,17 @@ export interface PageChangeSnapshot {
   runtime_score: number;
   is_baseline: boolean;
   created_at: string;
+}
+
+export interface UptimeStats {
+  monitor_id: number;
+  uptime_percentage: number;
+  total_checks: number;
+  up_checks: number;
+  down_checks: number;
+  average_ping: number;
+  start_time: string;
+  end_time: string;
 }
 
 export interface Heartbeat {
