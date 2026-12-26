@@ -45,15 +45,16 @@ function MonitorSidebarItem({ monitor }: { monitor: MonitorWithStatus }) {
   return (
     <Link
       href={`/monitors/${monitor.id}`}
+      title={monitor.name}
       className={cn(
         buttonVariants({ variant: "ghost" }),
-        "w-full justify-start px-3 py-2 h-auto font-normal",
+        "flex w-full min-w-0 justify-start px-3 py-2 h-auto font-normal",
         isActive && "bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground",
         !isActive && isDown && "bg-red-500/10 hover:bg-red-500/15",
         !monitor.active && "opacity-65"
       )}
     >
-      <div className="flex items-center justify-between w-full gap-2">
+      <div className="flex items-center justify-between w-full min-w-0 gap-2">
         <div className="flex items-center min-w-0 flex-1">
           <span className="relative flex h-2 w-2 mr-2 flex-shrink-0">
             {isDown && (
@@ -184,47 +185,49 @@ function SidebarContent({
         </div>
       </div>
 
-      <ScrollArea className="flex-1 px-4 pb-4">
-        {isLoading ? (
-          <div className="space-y-2">
-            <Skeleton className="h-9 w-full" />
-            <Skeleton className="h-9 w-full" />
-            <Skeleton className="h-9 w-full" />
-          </div>
-        ) : sortedMonitors.length > 0 ? (
-          <div className="space-y-1">
-            {sortedMonitors.map((monitor) => (
-              <div key={monitor.id} onClick={onClose}>
-                <MonitorSidebarItem monitor={monitor} />
-              </div>
-            ))}
-          </div>
-        ) : totalCount === 0 ? (
-          <div className="text-center py-8">
-            <p className="text-sm text-muted-foreground">No monitors yet</p>
-            <Link
-              href="/monitors/new"
-              className="mt-2 inline-block text-sm text-primary hover:underline"
-              onClick={onClose}
-            >
-              Add your first monitor
-            </Link>
-          </div>
-        ) : (
-          <div className="text-center py-8">
-            <p className="text-sm text-muted-foreground">No matching monitors</p>
-            <button
-              type="button"
-              onClick={() => {
-                setQuery('');
-                setFilter('all');
-              }}
-              className="mt-2 inline-block text-xs text-primary hover:underline"
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
+      <ScrollArea className="flex-1 min-h-0 [&_[data-slot=scroll-area-viewport]>div]:block!">
+        <div className="px-4 pb-4">
+          {isLoading ? (
+            <div className="space-y-2">
+              <Skeleton className="h-9 w-full" />
+              <Skeleton className="h-9 w-full" />
+              <Skeleton className="h-9 w-full" />
+            </div>
+          ) : sortedMonitors.length > 0 ? (
+            <div className="space-y-1">
+              {sortedMonitors.map((monitor) => (
+                <div key={monitor.id} onClick={onClose}>
+                  <MonitorSidebarItem monitor={monitor} />
+                </div>
+              ))}
+            </div>
+          ) : totalCount === 0 ? (
+            <div className="text-center py-8">
+              <p className="text-sm text-muted-foreground">No monitors yet</p>
+              <Link
+                href="/monitors/new"
+                className="mt-2 inline-block text-sm text-primary hover:underline"
+                onClick={onClose}
+              >
+                Add your first monitor
+              </Link>
+            </div>
+          ) : (
+            <div className="text-center py-8">
+              <p className="text-sm text-muted-foreground">No matching monitors</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery('');
+                  setFilter('all');
+                }}
+                className="mt-2 inline-block text-xs text-primary hover:underline"
+              >
+                Clear filters
+              </button>
+            </div>
+          )}
+        </div>
       </ScrollArea>
     </div>
   );
